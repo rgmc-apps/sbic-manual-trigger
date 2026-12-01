@@ -1,5 +1,6 @@
 """BigQuery Lookup tab: Document-AI header/detail search, alignment reports, insert-into-buffer, and Quick Align."""
 import re
+import time
 import requests
 from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify, render_template, url_for
@@ -10,6 +11,21 @@ from core.company import _resolve_bc_company, _company_name_matches, _merge_dupl
 from core.mssql import _split_po_refs, _fetch_from_customerpoul
 
 bp = Blueprint("document_ai_search", __name__)
+
+
+def _fetch_create_by(po_ref: str) -> str | None:
+    """This PO's CustomerPOUL createBy, or None if it isn't promoted into MSSQL at all.
+
+    /customerpoul/sync-inserted-orders filters CustomerPOUL by create_by FIRST, then
+    narrows by po_ref_numbers — a ref whose real createBy doesn't match the value
+    passed in is silently excluded no matter what po_ref_numbers says (confirmed live
+    2026-12-01: a batch of POs created via bc_direct_handoff was never synced because
+    the Quick Align call below passed no create_by at all, so rgmc-gcp-api defaulted
+    it to "trigger", which only ever matches the BigQuery bridge's own automated
+    inserts). None means there's no CustomerPOUL row for this ref under ANY createBy
+    value, so no create_by passed here could ever match it."""
+    header, _ = _fetch_from_customerpoul(po_ref)
+    return (header or {}).get("create_by") or None
 
 
 def _check_mssql_exists(po_ref: str) -> bool | None:
@@ -617,19 +633,24 @@ def api_bigquery_quick_align():
                                  clicking it manually, just one companies=A,B,C call
                                  instead of one call per company).
       status "lines_missing" -> trigger Sync from Cloud SQL, scoped to exactly these
-                                 PO refs via po_ref_numbers, with every company
-                                 similarly batched into one call.
+                                 PO refs via po_ref_numbers, batched into one call PER
+                                 DISTINCT createBy value found among them (see
+                                 _fetch_create_by — sync-inserted-orders filters
+                                 CustomerPOUL by create_by first, so a wrong value
+                                 silently matches nothing regardless of po_ref_numbers).
       anything else           -> reported back with no action taken (already aligned,
                                  or there's genuinely nothing safe to automate yet).
 
-    Both triggers are each a single HTTP call regardless of how many companies are
-    involved — /customerpoul/reprocess-buffer and /customerpoul/sync-inserted-orders
-    are rate-limited per endpoint path (30s cooldown, not per company — see
-    rgmc-gcp-api's rate_limiter.py), so looping per company here would 429 ("Endpoint
-    called too recently") as soon as a Quick Align batch spanned 2+ companies. Both
-    endpoints already accept a comma-separated companies list and publish one Pub/Sub
-    message that rgmc-worker-pool fans out per company itself, so batching here just
-    means one message doing in the worker pool what used to be several API calls.
+    Reprocess Buffer is always a single HTTP call regardless of how many companies are
+    involved — /customerpoul/reprocess-buffer is rate-limited per endpoint path (30s
+    cooldown, not per company — see rgmc-gcp-api's rate_limiter.py), so looping per
+    company here would 429 ("Endpoint called too recently") as soon as a Quick Align
+    batch spanned 2+ companies. It already accepts a comma-separated companies list and
+    publishes one Pub/Sub message that rgmc-worker-pool fans out per company itself, so
+    batching here just means one message doing in the worker pool what used to be
+    several API calls. Sync from Cloud SQL shares the same per-path rate limit, so it's
+    still one call per distinct createBy group (usually just one overall), spaced 31s
+    apart on the rare batch that spans more than one.
     """
     data = request.get_json(silent=True) or {}
     headers = data.get("headers") or []
@@ -692,36 +713,58 @@ def api_bigquery_quick_align():
                     "action": "reprocess", "status": "triggered" if ok else "failed", "detail": detail,
                 })
 
-    lines_missing_by_company: dict = {}
-    for r in rows:
-        if r["status"] == "lines_missing" and r["company"]:
-            lines_missing_by_company.setdefault(r["company"], []).append(r["po_ref_number"])
-    if lines_missing_by_company:
-        # Same single-call batching as reprocess above, for the same reason —
-        # /customerpoul/sync-inserted-orders shares the identical per-path rate
-        # limiter. po_ref_numbers is a flat, cross-company filter that the worker
-        # pool re-scopes to each company internally (_run_sync_from_cloudsql builds
-        # company_headers by resolving each row's own companyName), so mixing refs
-        # from different companies into one po_ref_numbers list is safe.
-        all_companies = sorted(lines_missing_by_company)
-        all_po_refs = [ref for refs in lines_missing_by_company.values() for ref in refs]
-        try:
-            resp = _gcp_api("POST", "/customerpoul/sync-inserted-orders", params={
-                "companies": ",".join(all_companies), "po_ref_numbers": ",".join(all_po_refs), **notify_params,
-            })
-            body, status_code = _proxy_json(resp)
-            ok = status_code == 200
-            detail = f"Sync from Cloud SQL triggered for {len(all_po_refs)} PO(s) across {', '.join(all_companies)}." if ok else (
-                f"Sync from Cloud SQL failed: {body.get('detail') or body}")
-            if ok and body.get("run_id"):
-                for company in all_companies:
-                    run_ids.append({"company": company, "action": "sync", "run_id": body["run_id"]})
-        except requests.RequestException as exc:
-            ok, detail = False, f"Sync from Cloud SQL request failed: {exc}"
-        for company, po_refs in lines_missing_by_company.items():
-            for po_ref in po_refs:
+    lines_missing_refs = [r["po_ref_number"] for r in rows if r["status"] == "lines_missing" and r["company"]]
+    if lines_missing_refs:
+        # Group by each ref's ACTUAL createBy (see _fetch_create_by) instead of
+        # guessing one value for the whole batch — sync-inserted-orders can only ever
+        # match a ref whose MSSQL row's createBy equals what's passed here.
+        with ThreadPoolExecutor(max_workers=min(20, len(lines_missing_refs))) as ex:
+            create_by_by_ref = dict(zip(lines_missing_refs, ex.map(_fetch_create_by, lines_missing_refs)))
+
+        by_create_by: dict[str, list[str]] = {}
+        for ref in lines_missing_refs:
+            create_by = create_by_by_ref.get(ref)
+            if create_by:
+                by_create_by.setdefault(create_by, []).append(ref)
+            else:
+                # No CustomerPOUL row at all under any createBy — Sync from Cloud SQL
+                # has nothing to check this against, no matter what's passed.
                 results.append({
-                    "po_ref": po_ref, "company": company,
+                    "po_ref": ref, "company": po_ref_to_company.get(ref),
+                    "action": "sync", "status": "failed",
+                    "detail": "Not found in MSSQL (CustomerPOUL) — Sync from Cloud SQL can't check it this way.",
+                })
+
+        for i, (create_by, refs_for_group) in enumerate(sorted(by_create_by.items())):
+            if i > 0:
+                # /customerpoul/sync-inserted-orders is rate-limited per endpoint PATH
+                # (30s cooldown, not per create_by — see rgmc-gcp-api's
+                # rate_limiter.py), so more than one distinct createBy value in this
+                # batch means more than one call to the same path, spaced the same
+                # way every other retrigger in this codebase already has to.
+                time.sleep(31)
+            companies_for_group = sorted({
+                po_ref_to_company[ref] for ref in refs_for_group if po_ref_to_company.get(ref)
+            })
+            try:
+                resp = _gcp_api("POST", "/customerpoul/sync-inserted-orders", params={
+                    "companies": ",".join(companies_for_group), "create_by": create_by,
+                    "po_ref_numbers": ",".join(refs_for_group), **notify_params,
+                })
+                body, status_code = _proxy_json(resp)
+                ok = status_code == 200
+                detail = (
+                    f"Sync from Cloud SQL triggered for {len(refs_for_group)} PO(s) (create_by={create_by!r})."
+                    if ok else f"Sync from Cloud SQL failed: {body.get('detail') or body}"
+                )
+                if ok and body.get("run_id"):
+                    for company in companies_for_group:
+                        run_ids.append({"company": company, "action": "sync", "run_id": body["run_id"]})
+            except requests.RequestException as exc:
+                ok, detail = False, f"Sync from Cloud SQL request failed: {exc}"
+            for ref in refs_for_group:
+                results.append({
+                    "po_ref": ref, "company": po_ref_to_company.get(ref),
                     "action": "sync", "status": "triggered" if ok else "failed", "detail": detail,
                 })
 
