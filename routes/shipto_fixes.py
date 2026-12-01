@@ -6,6 +6,7 @@ from core.config import _SBIC_AI_SUBMITTED_BY
 from core.http_clients import _bc_api, _gcp_api, _proxy_json, _bc_proxy_get_json
 from core.email_utils import _employee_notify_params
 from core.overrides_data import _fetch_overrides_by_type, _match_branch_override, _match_customer_override
+from core.ai_lookup import fetch_ai_lookup_name_map, fetch_ai_lookup_branch_map, suggest_ai_lookup_shipto
 
 bp = Blueprint("shipto_fixes", __name__)
 
@@ -274,6 +275,8 @@ def api_apply_known_overrides():
 
     branch_overrides = _fetch_overrides_by_type("branch")
     customer_overrides_by_key = {(ov.get("key") or "").strip().upper(): ov for ov in _fetch_overrides_by_type("customer")}
+    ai_lookup_name_map = fetch_ai_lookup_name_map(company)
+    ai_lookup_branch_map = fetch_ai_lookup_branch_map(company)
     candidates = [o for o in orders if o.get("id") not in already_queued_ids]
 
     def _resolve_one(order):
@@ -282,6 +285,11 @@ def api_apply_known_overrides():
         match = _match_branch_override(branch_overrides, branch_name)
         if not match:
             match = _match_customer_override(customer_overrides_by_key, customer_name, branch_name, po_ref)
+        if not match:
+            # Falls through to AI Lookup Names/Branch Name only when no human-saved
+            # override already covers this branch — a saved override is an explicit,
+            # already-vetted decision and always wins over an automatic match.
+            match = suggest_ai_lookup_shipto(ai_lookup_name_map, ai_lookup_branch_map, customer_name, branch_name)
         if not match:
             return order, None, None
         # BC's Ship-to Address table is scoped per customer — an override's ship-to is

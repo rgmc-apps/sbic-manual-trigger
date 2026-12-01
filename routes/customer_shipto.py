@@ -7,6 +7,7 @@ from core.http_clients import _bc_api, _gcp_api, _proxy_json, _bc_proxy_get_json
 from core.mssql import _split_po_refs
 from core.email_utils import _html_table, send_email
 from routes.shipto_fixes import _find_orders_by_customer
+from core.ai_lookup import fetch_ai_lookup_name_map, fetch_ai_lookup_branch_map, suggest_ai_lookup_shipto
 
 bp = Blueprint("customer_shipto", __name__)
 
@@ -70,12 +71,15 @@ def _find_orders_for_customer_shipto_mismatch(
 
 
 def _fetch_bq_customer_branch_names(po_refs: list) -> dict:
-    """po_ref -> BigQuery int_document_ai's customer_branch_name (the raw Document-AI-
-    extracted branch text, as originally uploaded) — shown alongside each Customer/
-    Ship-To Mismatch result so a human has the ORIGINAL branch text to compare against
-    BC's current (possibly wrong) ship-to, without leaving the page. Batched via the
-    same document-ai/search IN UNNEST(...) endpoint _fetch_expected_lines_batch already
-    uses for the Missing Items tab, chunked by 100 refs per call.
+    """po_ref -> {"customer_name", "customer_branch_name"} from BigQuery int_document_ai
+    (the raw Document-AI-extracted text, as originally uploaded) — the branch name is
+    shown alongside each Customer/Ship-To Mismatch result so a human has the ORIGINAL
+    branch text to compare against BC's current (possibly wrong) ship-to, without
+    leaving the page; both fields feed the AI Lookup Names/Branch Name suggestion (see
+    core.ai_lookup.suggest_ai_lookup_shipto), which needs the raw uploaded customer
+    name too, not just the branch. Batched via the same document-ai/search IN
+    UNNEST(...) endpoint _fetch_expected_lines_batch already uses for the Missing
+    Items tab, chunked by 100 refs per call.
 
     Rows come back ordered by created_at DESC (search_document_ai's own ORDER BY), so
     the first row seen per po_ref is the most recent extraction — same "latest wins"
@@ -106,7 +110,10 @@ def _fetch_bq_customer_branch_names(po_refs: list) -> dict:
             for r in rows:
                 ref = r.get("po_ref_number")
                 if ref and ref not in by_ref:
-                    by_ref[ref] = r.get("customer_branch_name") or ""
+                    by_ref[ref] = {
+                        "customer_name": r.get("customer_name") or "",
+                        "customer_branch_name": r.get("customer_branch_name") or "",
+                    }
     return by_ref
 
 
@@ -114,9 +121,16 @@ def _fetch_bq_customer_branch_names(po_refs: list) -> dict:
 def api_sales_orders_customer_shipto_mismatch():
     """Open BC Sales Orders (submittedBy == "SBIC AI Uploading") for the Customer/Ship-To
     Mismatch tab — see _find_orders_for_customer_shipto_mismatch. Read-only: nothing here
-    ever changes an existing Sales Order. Each order is enriched with bqCustomerBranchName
-    (see _fetch_bq_customer_branch_names) so the UI can show the original BigQuery-
-    extracted branch alongside BC's current customer/ship-to."""
+    ever changes an existing Sales Order. Each order is enriched with:
+      - bqCustomerBranchName (see _fetch_bq_customer_branch_names) — the original
+        BigQuery-extracted branch, shown alongside BC's current customer/ship-to.
+      - aiLookupSuggestion — an AI Lookup Names/Branch Name match (see
+        core.ai_lookup.suggest_ai_lookup_shipto) against the order's ORIGINAL uploaded
+        customer/branch text, not its current (possibly wrong) BC values — purely
+        informational, never auto-applied; a human still picks and queues the actual
+        fix via Link Ship-To…, same as this tab's existing design (there's no
+        "correct" value this search can auto-detect, only a hint to compare against).
+    """
     company = (request.args.get("company") or "").strip()
     if not company:
         return jsonify({"error": "company is required"}), 400
@@ -129,9 +143,16 @@ def api_sales_orders_customer_shipto_mismatch():
         orders = _find_orders_for_customer_shipto_mismatch(
             company, po_ref_number, date_from, date_to, customer_name, ship_to_search,
         )
-        branch_by_ref = _fetch_bq_customer_branch_names([o.get("externalDocumentNo") for o in orders])
+        bq_info_by_ref = _fetch_bq_customer_branch_names([o.get("externalDocumentNo") for o in orders])
+        ai_lookup_name_map = fetch_ai_lookup_name_map(company)
+        ai_lookup_branch_map = fetch_ai_lookup_branch_map(company)
         for o in orders:
-            o["bqCustomerBranchName"] = branch_by_ref.get(o.get("externalDocumentNo") or "", "")
+            bq_info = bq_info_by_ref.get(o.get("externalDocumentNo") or "", {})
+            o["bqCustomerBranchName"] = bq_info.get("customer_branch_name", "")
+            o["aiLookupSuggestion"] = suggest_ai_lookup_shipto(
+                ai_lookup_name_map, ai_lookup_branch_map,
+                bq_info.get("customer_name"), bq_info.get("customer_branch_name"),
+            )
         return jsonify({"data": orders, "total": len(orders)})
     except requests.RequestException as exc:
         return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
