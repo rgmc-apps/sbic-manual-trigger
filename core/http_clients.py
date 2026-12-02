@@ -1,7 +1,41 @@
 """Thin proxy helpers to the two backend services this app talks to: rgmc-bc-api (BC/Firestore) and rgmc-gcp-api (MSSQL/BigQuery)."""
+import time
 import requests
 from flask import jsonify
 from .config import BC_API_BASE, GCP_API_BASE, API_TIMEOUT
+
+# Both backends return a clean 502/503/504 far more often than they raise a raw
+# connection error — confirmed repeatedly live (rgmc-gcp-api's own BigQuery-backed
+# routes in particular: "BigQuery read timed out after 120s" comes back as a real
+# 504 response, not a dropped connection). Retrying THAT is safe regardless of HTTP
+# method, since it means the upstream gateway/service gave up before completing the
+# request — nothing was written. A raw request-level exception (timeout, connection
+# reset) is murkier for a non-GET call (the write may have already landed
+# server-side with only the response lost in transit), so that's only retried for
+# GET, where a retry is inherently safe either way.
+# shortcut: fixed attempt count/backoff regardless of which timeout a caller passed
+# (API_TIMEOUT vs BQ_PROXY_TIMEOUT) — if the slow BigQuery-backed routes ever need a
+# shorter retry budget than this, give _request_with_retry its own max-attempts kwarg.
+_RETRYABLE_STATUS = (502, 503, 504)
+_RETRY_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 1.5
+
+
+def _request_with_retry(method: str, url: str, **kwargs) -> requests.Response:
+    for attempt in range(_RETRY_ATTEMPTS):
+        last_attempt = attempt == _RETRY_ATTEMPTS - 1
+        try:
+            resp = requests.request(method, url, **kwargs)
+        except requests.RequestException:
+            if method.upper() != "GET" or last_attempt:
+                raise
+            time.sleep(_RETRY_BACKOFF_SECONDS)
+            continue
+        if resp.status_code in _RETRYABLE_STATUS and not last_attempt:
+            time.sleep(_RETRY_BACKOFF_SECONDS)
+            continue
+        return resp
+
 
 def _bc_api(method: str, path: str, **kwargs):
     # setdefault, not a hardcoded kwarg — a caller passing its own timeout= used to
@@ -10,14 +44,12 @@ def _bc_api(method: str, path: str, **kwargs):
     # longer on a call that's known to need it (e.g. BigQuery queries — see _gcp_api's
     # document-ai/search caller).
     kwargs.setdefault("timeout", API_TIMEOUT)
-    resp = requests.request(method, f"{BC_API_BASE}{path}", **kwargs)
-    return resp
+    return _request_with_retry(method, f"{BC_API_BASE}{path}", **kwargs)
 
 
 def _gcp_api(method: str, path: str, **kwargs):
     kwargs.setdefault("timeout", API_TIMEOUT)
-    resp = requests.request(method, f"{GCP_API_BASE}{path}", **kwargs)
-    return resp
+    return _request_with_retry(method, f"{GCP_API_BASE}{path}", **kwargs)
 
 
 def _proxy_json(resp: requests.Response):
