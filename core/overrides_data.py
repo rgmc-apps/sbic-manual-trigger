@@ -40,6 +40,46 @@ def _fetch_item_ref_map(company: str) -> dict:
     }
 
 
+def _sync_sku_overrides_to_item_references(company: str) -> dict:
+    """For every saved "sku" override resolved to a BC itemNo, create a matching
+    Item Reference (Pag50349, referenceType="Customer") in BC if one doesn't already
+    exist for that customerSKUCode — so a manually-linked SKU resolves on its own via
+    the normal AI Lookup/Item Reference tier on the next PO, without needing the
+    override again. Best-effort: each create is independent, a failure on one SKU
+    doesn't stop the rest. Returns {"created": [...], "skipped_existing": n, "failed": [...]}."""
+    sku_overrides = _fetch_overrides_by_type("sku")
+    existing_ref_map = _fetch_item_ref_map(company)
+
+    created, failed = [], []
+    skipped_existing = 0
+    for ov in sku_overrides:
+        sku_code = (ov.get("key") or "").strip()
+        resolved = ov.get("resolved") or {}
+        item_no = resolved.get("itemNo")
+        if not sku_code or not item_no:
+            continue
+        if sku_code.upper() in existing_ref_map:
+            skipped_existing += 1
+            continue
+        try:
+            resp = _bc_api("POST", "/bc/custom/v2/item-references", params={"company": company}, json={
+                "itemNo": item_no,
+                "referenceNo": sku_code,
+                "referenceType": "Customer",
+                "description": resolved.get("description") or "",
+            })
+            body, status_code = _proxy_json(resp)
+        except requests.RequestException as exc:
+            failed.append({"sku": sku_code, "itemNo": item_no, "error": str(exc)})
+            continue
+        if status_code not in (200, 201):
+            failed.append({"sku": sku_code, "itemNo": item_no, "error": body})
+            continue
+        created.append({"sku": sku_code, "itemNo": item_no})
+
+    return {"created": created, "skipped_existing": skipped_existing, "failed": failed}
+
+
 def _match_branch_override(branch_overrides: list, branch_name: str) -> dict | None:
     """The already-saved "branch" override's ship-to for this exact customerBranchName,
     if one exists in `branch_overrides` (see _fetch_overrides_by_type) — a human already

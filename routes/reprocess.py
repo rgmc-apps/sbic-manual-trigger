@@ -3,6 +3,7 @@ import requests
 from flask import Blueprint, request, jsonify
 from core.http_clients import _bc_api, _gcp_api, _proxy_json
 from core.email_utils import _employee_notify_params
+from core.overrides_data import _sync_sku_overrides_to_item_references
 
 bp = Blueprint("reprocess", __name__)
 
@@ -32,10 +33,17 @@ def api_reprocess():
     if err:
         return err
 
+    try:
+        item_references_synced = _sync_sku_overrides_to_item_references(company)
+    except Exception:
+        item_references_synced = None
+
     params = {"companies": company, **notify_params}
     try:
         resp = _gcp_api("POST", "/customerpoul/reprocess-buffer", params=params)
         body, status_code = _proxy_json(resp)
+        if status_code == 200 and isinstance(body, dict):
+            body["item_references_synced"] = item_references_synced
         return jsonify(body), status_code
     except requests.RequestException as exc:
         return jsonify({"error": f"Could not reach rgmc-gcp-api: {exc}"}), 502
