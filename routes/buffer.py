@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from flask import Blueprint, request, jsonify
 from core.config import API_TIMEOUT, GCP_API_BASE, BQ_PROXY_TIMEOUT
 from core.http_clients import _bc_api, _gcp_api, _proxy_json
+from core.overrides_data import _fetch_item_ref_map
+from core.ai_lookup import fetch_ai_lookup_name_map, fetch_ai_lookup_branch_map, suggest_ai_lookup_shipto
 
 bp = Blueprint("buffer", __name__)
 
@@ -403,3 +405,82 @@ def api_buffer_resolve_file_scope():
     if not po_refs:
         return jsonify({"error": f"No PO found for {query!r} — not a known fileName or PO ref number."}), 404
     return jsonify({"file_name": file_name, "po_ref_numbers": po_refs, "count": len(po_refs)})
+
+
+@bp.route("/api/buffer/align-ai-lookup", methods=["POST"])
+def api_buffer_align_ai_lookup():
+    """Bulk-resolve pending Buffer-tab branch/SKU groups using BC's AI Lookup Names +
+    Branch Name (ship-to) and Item References (referenceType=Customer, SKU) — the
+    same two sources rgmc-worker-pool's _create_order/_resolve_valid_lines already
+    check automatically on every handoff attempt (see core.ai_lookup and
+    core.overrides_data._fetch_item_ref_map's own docstrings). Applying them here as
+    SAVED OVERRIDES means a group that only now has a matching BC entry gets resolved
+    immediately — and, via buffer_ids, patched directly onto every buffer doc sharing
+    it — instead of waiting on a human to notice and re-run Reprocess Buffer on the
+    chance it resolves this time.
+
+    Only ever SAVES overrides (and the buffer docs they patch) — never reprocesses or
+    writes a Sales Order. Same queue-then-apply shape as every other link-then-apply
+    flow in this app; Reprocess Buffer is still the separate, explicit next step.
+
+    Skips: any group that already has a saved override (a human's decision always
+    wins), SKU groups with no raw SKU code (missing_sku — nothing to match), and
+    customer groups entirely (a "customer" override has no single branch to pair
+    with AI Lookup Branch Name against).
+    """
+    data = request.get_json(silent=True) or {}
+    company = (data.get("company") or "").strip().upper()
+    resolved_by = (data.get("resolved_by") or "").strip() or "AI Lookup / Item References cleanup"
+    if not company:
+        return jsonify({"error": "company is required"}), 400
+
+    try:
+        body, status_code = _build_buffer_response(company, recover=False)
+    except requests.RequestException as exc:
+        return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
+    if status_code != 200:
+        return jsonify(body), status_code
+    groups = body["groups"]
+
+    ai_lookup_name_map = fetch_ai_lookup_name_map(company)
+    ai_lookup_branch_map = fetch_ai_lookup_branch_map(company)
+    item_ref_map = _fetch_item_ref_map(company)
+
+    def _save_override(override_type: str, key: str, resolved: dict, buffer_ids: list, source: str) -> dict:
+        try:
+            resp = _bc_api("POST", "/bc/custom/v2/so-buffer/overrides", json={
+                "type": override_type, "key": key, "resolved": resolved,
+                "resolved_by": f"{resolved_by} ({source})", "buffer_ids": buffer_ids,
+            })
+            save_body, save_status = _proxy_json(resp)
+            ok = save_status in (200, 201)
+            detail = None if ok else (save_body.get("detail") or save_body.get("error") or f"HTTP {save_status}")
+        except requests.RequestException as exc:
+            ok, detail = False, f"Request failed: {exc}"
+        return {"key": key, "ok": ok, "resolved": resolved if ok else None, "detail": detail}
+
+    branch_results = []
+    for g in groups["branch"]:
+        if g.get("resolved"):
+            continue
+        match = suggest_ai_lookup_shipto(ai_lookup_name_map, ai_lookup_branch_map, g.get("customer_name"), g["key"])
+        if not match:
+            continue
+        resolved = {"shipToCode": match["code"], "name": match["name"], "customerNo": match["customerNumber"]}
+        branch_results.append(_save_override("branch", g["key"], resolved, g["buffer_ids"], match["source"]))
+
+    sku_results = []
+    for g in groups["sku"]:
+        if g.get("resolved") or g.get("missing_sku"):
+            continue
+        match = item_ref_map.get(g["key"].strip().upper())
+        if not match:
+            continue
+        resolved = {"itemNo": match["itemNo"], "description": match.get("description") or ""}
+        sku_results.append(_save_override("sku", g["key"], resolved, g["buffer_ids"], "Item References (Customer)"))
+
+    return jsonify({
+        "branch_attempted": len(branch_results), "branch_resolved": sum(1 for r in branch_results if r["ok"]),
+        "sku_attempted": len(sku_results), "sku_resolved": sum(1 for r in sku_results if r["ok"]),
+        "branch_results": branch_results, "sku_results": sku_results,
+    })
