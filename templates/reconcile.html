@@ -107,6 +107,17 @@
               <span class="btn-spinner hidden" id="load-spinner"></span>
               <span id="load-btn-label">Load Buffer</span>
             </button>
+            <div class="form-group toolbar-select">
+              <label class="form-label" for="destination-filter-select">Destination</label>
+              <div class="select-wrapper">
+                <select class="form-select" id="destination-filter-select">
+                  <option value="">— All —</option>
+                  <option value="bc">BC Handoff only</option>
+                  <option value="mssql_only">MSSQL only (e.g. MTC — never reaches BC)</option>
+                  <option value="unknown">Unknown origin</option>
+                </select>
+              </div>
+            </div>
             <button class="btn-reprocess" id="reprocess-btn" type="button" disabled>
               <span class="btn-spinner hidden" id="reprocess-spinner"></span>
               <span id="reprocess-btn-label">Reprocess Buffer</span>
@@ -725,6 +736,7 @@
           <span class="group-key"></span>
           <span class="group-desc"></span>
           <span class="group-confidence-badge hidden"></span>
+          <span class="group-destination-badge hidden"></span>
         </div>
         <div class="group-meta">
           <span class="group-po-count"></span>

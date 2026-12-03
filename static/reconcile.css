@@ -413,6 +413,25 @@
   border: 1px solid color-mix(in srgb, var(--brand) 35%, transparent);
 }
 
+.group-destination-badge {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: .72rem;
+  font-weight: 600;
+}
+.group-destination-badge.destination-mssql-only {
+  color: #92400e;
+  background: color-mix(in srgb, #92400e 14%, transparent);
+  border: 1px solid color-mix(in srgb, #92400e 35%, transparent);
+}
+.group-destination-badge.destination-unknown {
+  color: #6b7280;
+  background: color-mix(in srgb, #6b7280 14%, transparent);
+  border: 1px solid color-mix(in srgb, #6b7280 35%, transparent);
+}
+
 .group-meta { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .group-po-count {
   font-size: .72rem;

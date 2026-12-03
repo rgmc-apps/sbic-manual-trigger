@@ -13,6 +13,7 @@ import {
 import { activateActionTab } from "./tabs.js";
 
   const companySelect = document.getElementById("company-select");
+  const destinationFilterSelect = document.getElementById("destination-filter-select");
   const cloudsqlCompanySelect = document.getElementById("cloudsql-company-select");
   const overridesCompanySelect = document.getElementById("overrides-company-select");
   const loadBtn       = document.getElementById("load-btn");
@@ -51,10 +52,22 @@ import { activateActionTab } from "./tabs.js";
   // state.groups[type] directly, never this filtered view.
   export let fileScope = null;
 
+  // Items (SKU) / Customer Branches / Customers tabs carry a "destination" per group
+  // ("bc" / "mssql_only" / "unknown" — see routes/buffer.py's _order_destination) so
+  // a human reviewing the Buffer tab (or building an Item Reference gap report from
+  // it) can tell "needs resolving for BC" apart from "will never reach BC regardless"
+  // (e.g. an MTC-brand item riding through the same SBIC PO pipeline). UOM groups
+  // don't carry this — see routes/buffer.py's _group_buffer, out of scope there.
   function visibleGroups(type) {
-    const list = (state && state.groups[type]) || [];
-    if (!fileScope) return list;
-    return list.filter((g) => (g.po_refs || []).some((ref) => fileScope.poRefs.has(String(ref).trim().toUpperCase())));
+    let list = (state && state.groups[type]) || [];
+    if (fileScope) {
+      list = list.filter((g) => (g.po_refs || []).some((ref) => fileScope.poRefs.has(String(ref).trim().toUpperCase())));
+    }
+    const destinationFilter = destinationFilterSelect ? destinationFilterSelect.value : "";
+    if (destinationFilter && type !== "uom" && type !== "sku_inactive") {
+      list = list.filter((g) => (g.destination || "unknown") === destinationFilter);
+    }
+    return list;
   }
 
   function visibleOrders() {
@@ -640,6 +653,19 @@ import { activateActionTab } from "./tabs.js";
     row.querySelector(".group-desc").textContent = groupDescText(type, group);
     if (type === "sku" && (group.missing_sku || group.has_nonpositive_qty)) {
       row.classList.add("group-flagged");
+    }
+
+    // Only flag the exceptions — a plain "bc" (the expected/default case) gets no
+    // badge at all, so the common case stays uncluttered.
+    const destinationBadge = row.querySelector(".group-destination-badge");
+    if (group.destination === "mssql_only") {
+      destinationBadge.textContent = "MSSQL only — never reaches BC";
+      destinationBadge.classList.add("destination-mssql-only");
+      destinationBadge.classList.remove("hidden");
+    } else if (group.destination === "unknown") {
+      destinationBadge.textContent = "Origin unknown";
+      destinationBadge.classList.add("destination-unknown");
+      destinationBadge.classList.remove("hidden");
     }
     row.querySelector(".group-po-count").textContent =
       `${group.po_count} PO${group.po_count === 1 ? "" : "s"}`;
@@ -1301,6 +1327,10 @@ import { activateActionTab } from "./tabs.js";
   fileScopeApplyBtn.addEventListener("click", applyFileScope);
   fileScopeClearBtn.addEventListener("click", clearFileScope);
   fileScopeInput.addEventListener("keydown", (e) => { if (e.key === "Enter") applyFileScope(); });
+
+  if (destinationFilterSelect) {
+    destinationFilterSelect.addEventListener("change", () => { if (state) renderAll(); });
+  }
 
   // Deep link from the BC Alignment Report's "Open Buffer tab — {company}" links
   // (?tab=buffer&company=SBIC) — jumps straight to that tab with the company

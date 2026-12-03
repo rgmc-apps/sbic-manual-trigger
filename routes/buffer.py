@@ -7,6 +7,7 @@ from core.config import API_TIMEOUT, GCP_API_BASE, BQ_PROXY_TIMEOUT
 from core.http_clients import _bc_api, _gcp_api, _proxy_json
 from core.overrides_data import _fetch_item_ref_map
 from core.ai_lookup import fetch_ai_lookup_name_map, fetch_ai_lookup_branch_map, suggest_ai_lookup_shipto
+from core.company import _company_name_matches
 
 bp = Blueprint("buffer", __name__)
 
@@ -61,6 +62,69 @@ def _extract_uom_issues(order: dict) -> list[dict]:
     return list(issues.values())
 
 
+def _order_destination(company_name: str) -> str:
+    """"bc" / "mssql_only" / "unknown" for one order's TRUE origin companyName (the
+    raw BigQuery int_document_ai row's own company_name -- see
+    _fetch_bq_origin_by_ref, NOT the buffer doc's own header.companyName).
+
+    Confirmed live 2026-12-03: a buffered order's own header.companyName can be
+    wrong -- every doc inspected so far reads "SUNCOAST BRANDS" regardless of the
+    PO's real origin, apparently stamped that way by whatever bulk "bypass_insert"
+    pass created it, while the SAME po_ref's raw BigQuery int_document_ai header
+    (the actual Document-AI-extracted upload) correctly says "MANILA TASTE CURATORS
+    VENTURES". MTC has no BC company configured at all (see core.config's
+    RECONCILE_COMPANIES/BC_HANDOFF_COMPANY_MAP comments), so an order whose TRUE
+    origin is MTC can never become a BC Sales Order no matter how its SKU/branch/
+    customer links get resolved here -- surfaced so a human scanning the Buffer tab
+    (or building an Item Reference gap report from it) can tell "needs resolving for
+    BC" apart from "will never reach BC regardless"."""
+    if _company_name_matches(company_name, "SBIC"):
+        return "bc"
+    if _company_name_matches(company_name, "MTC"):
+        return "mssql_only"
+    return "unknown"
+
+
+def _fetch_bq_origin_by_ref(po_refs: list) -> dict:
+    """po_ref -> TRUE origin company_name, from BigQuery's raw int_document_ai header
+    row (never the buffer doc's own, sometimes-overwritten header.companyName -- see
+    _order_destination). Best-effort and batched (chunks of 100, same
+    document-ai/search endpoint _fetch_bq_customer_branch_names in customer_shipto.py
+    already uses the same way) -- a ref BigQuery has no header for (e.g. manually
+    encoded, never through Document AI) is simply absent, and callers fall back to
+    the buffer doc's own companyName for those.
+
+    This is a real BigQuery read (can take several seconds), so it's only ever
+    called from the slow /api/buffer/lines recovery pass, never the fast default
+    /api/buffer load -- same fast/slow split _recover_missing_lines already follows.
+    """
+    unique_refs = sorted({r for r in po_refs if r})
+    if not unique_refs:
+        return {}
+    chunks = [unique_refs[i:i + 100] for i in range(0, len(unique_refs), 100)]
+
+    def _fetch_chunk(chunk):
+        try:
+            resp = _gcp_api("GET", "/bigquery_routes/document-ai/search", params={
+                "po_ref_number": ",".join(chunk),
+            }, timeout=BQ_PROXY_TIMEOUT)
+            body, status_code = _proxy_json(resp)
+            if status_code == 200:
+                return body.get("data") or []
+        except requests.RequestException:
+            pass
+        return []
+
+    by_ref: dict = {}
+    with ThreadPoolExecutor(max_workers=min(5, len(chunks))) as ex:
+        for rows in ex.map(_fetch_chunk, chunks):
+            for r in rows:
+                ref = r.get("po_ref_number")
+                if ref and ref not in by_ref:
+                    by_ref[ref] = r.get("company_name") or ""
+    return by_ref
+
+
 _NUMERIC_SKU_FLOAT_ARTIFACT_RE = re.compile(r"^(\d+)\.0$")
 
 
@@ -78,13 +142,23 @@ def _canonical_sku_code(sku: str) -> str:
     return m.group(1) if m else sku
 
 
-def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = None) -> dict:
+def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = None,
+                   bq_origin_by_ref: dict | None = None) -> dict:
     """Group buffered orders by shared SKU code / customer branch name / customer name.
 
     Each group is resolvable once and applies to every buffered PO sharing that exact
     raw value — this is the "consolidate the POs with the same item codes / customer
     branch name / customer name" behavior. overrides is the flat list from
     GET /bc/custom/v2/so-buffer/overrides.
+
+    bq_origin_by_ref (optional, from _fetch_bq_origin_by_ref) is po_ref -> TRUE origin
+    company_name. Every sku/branch/customer group additionally carries a "destination"
+    ("bc" / "mssql_only" / "unknown") and is keyed by (destination, raw text) rather
+    than raw text alone, so the same raw SKU/branch/customer ordered under two
+    different true-origin brands shows as two separate groups — see _order_destination.
+    Omit this (the fast default /api/buffer load) and every group's destination falls
+    back to "unknown" unless the buffer doc's own header.companyName happens to match
+    a known term.
 
     inactive_skus is the flat list from GET /bc/custom/v2/so-buffer/inactive-skus — any
     SKU group whose key matches one is pulled out of "sku" and returned under
@@ -110,10 +184,25 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
         po_ref = header.get("poRefNumber") or buffer_id
         branch_name = (header.get("customerBranchName") or "").strip()
         customer_name = (header.get("customerName") or "").strip()
+        # TRUE origin first (bq_origin_by_ref, keyed by po_ref) -- falls back to the
+        # buffer doc's own, sometimes-wrong header.companyName only when BigQuery has
+        # no row for this ref at all (e.g. manually encoded, never through Document
+        # AI). See _order_destination's own docstring for why the buffer doc's own
+        # tag can't be trusted alone.
+        origin_company_name = (bq_origin_by_ref or {}).get(po_ref) or header.get("companyName")
+        destination = _order_destination(origin_company_name)
 
         if branch_name:
-            g = branch_groups.setdefault(branch_name.upper(), {
+            # Destination folded into the dict key (not just a tag) -- the same raw
+            # branch/customer/SKU text under a different true-origin brand is a
+            # DIFFERENT group, per the "same item on different brands = separate
+            # items" rule. Override MATCHING in _finalize below still goes by the raw
+            # key alone (see that function's own comment) -- only the grouping/
+            # display identity splits here.
+            dict_key = f"{destination}::{branch_name.upper()}"
+            g = branch_groups.setdefault(dict_key, {
                 "key": branch_name,
+                "destination": destination,
                 # Display-only context (not part of the consolidation key) — the
                 # frontend renders "<branch> (<customer> - <company>)" from these.
                 "customer_name": customer_name,
@@ -124,8 +213,9 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
             g["buffer_ids"].append(buffer_id)
 
         if customer_name:
-            g = customer_groups.setdefault(customer_name.upper(), {
-                "key": customer_name, "po_refs": [], "buffer_ids": [],
+            dict_key = f"{destination}::{customer_name.upper()}"
+            g = customer_groups.setdefault(dict_key, {
+                "key": customer_name, "destination": destination, "po_refs": [], "buffer_ids": [],
             })
             g["po_refs"].append(po_ref)
             g["buffer_ids"].append(buffer_id)
@@ -149,7 +239,7 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
 
             if sku:
                 sku = _canonical_sku_code(sku)
-                dict_key = sku.upper()
+                base_key = sku.upper()
                 display_key = sku
             else:
                 # Blank SKU code — these are exactly the lines that fail with
@@ -158,10 +248,12 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
                 # description (the only distinguishing raw text available), or a
                 # fixed bucket if that's blank too.
                 display_key = desc or "(no SKU code, no description)"
-                dict_key = f"__NOSKU__::{display_key.upper()}"
+                base_key = f"__NOSKU__::{display_key.upper()}"
+            dict_key = f"{destination}::{base_key}"
 
             g = sku_groups.setdefault(dict_key, {
                 "key": display_key,
+                "destination": destination,
                 "description": desc,
                 "missing_sku": not sku,
                 "has_nonpositive_qty": False,
@@ -193,8 +285,17 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
 
     def _finalize(groups: dict, override_type: str) -> list:
         result = []
-        for key_upper, g in groups.items():
-            override = overrides_by_key.get(f"{override_type}::{key_upper}")
+        for _dict_key, g in groups.items():
+            # By the group's own RAW key, never the (possibly destination-prefixed)
+            # dict key above — an override is saved/matched purely by raw SKU/branch/
+            # customer text (so_buffer_service and rgmc-worker-pool's own override
+            # matching on the Reprocess Buffer side both key this way too), so a
+            # destination split here is display-only: resolving one brand's split row
+            # for a given raw key currently also resolves the other brand's row
+            # sharing that same raw text, until the override system itself grows a
+            # destination/brand dimension.
+            raw_key_upper = (g.get("key") or "").strip().upper()
+            override = overrides_by_key.get(f"{override_type}::{raw_key_upper}")
             result.append({
                 **g,
                 "po_count": len(set(g["po_refs"])),
@@ -319,13 +420,20 @@ def _build_buffer_response(company: str, recover: bool):
     inactive_skus = inactive_body.get("data", []) if inactive_status == 200 else []
 
     orders = orders_body.get("data", [])
+    bq_origin_by_ref = None
     if recover:
         _recover_missing_lines(orders)
+        # Same fast/slow split as line recovery above -- a real BigQuery read, only
+        # ever done on the background /api/buffer/lines pass, never the fast default
+        # /api/buffer load. See _fetch_bq_origin_by_ref's own docstring for why this
+        # (not the buffer doc's own header.companyName) is the trustworthy signal.
+        po_refs = [(o.get("header") or {}).get("poRefNumber") for o in orders]
+        bq_origin_by_ref = _fetch_bq_origin_by_ref(po_refs)
     return {
         "company": company,
         "order_count": len(orders),
         "orders": orders,
-        "groups": _group_buffer(orders, overrides, inactive_skus),
+        "groups": _group_buffer(orders, overrides, inactive_skus, bq_origin_by_ref),
     }, 200
 
 
