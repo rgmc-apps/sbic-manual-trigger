@@ -99,6 +99,52 @@ def api_unmark_sku_inactive(doc_id):
         return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
 
 
+@bp.route("/api/inactive-pos", methods=["GET"])
+def api_list_inactive_pos():
+    """List every PO ref marked inactive — the whole-order exclusion, coarser than
+    api_list_inactive_skus (see so_buffer_service's so_buffer_inactive_pos_{env}
+    docstring in rgmc-bc-api)."""
+    try:
+        resp = _bc_api("GET", "/bc/custom/v2/so-buffer/inactive-pos")
+        body, status_code = _proxy_json(resp)
+        return jsonify(body), status_code
+    except requests.RequestException as exc:
+        return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
+
+
+@bp.route("/api/inactive-pos", methods=["POST"])
+def api_mark_po_inactive():
+    """Mark a whole buffered PO ref inactive — excludes it entirely from every
+    Buffer tab group (Items/Branch/Customer/UOM) and from every future Reprocess
+    Buffer attempt (rgmc-worker-pool's _run_batch skips it before it ever re-enters
+    BC), instead of a human having to mark each of its SKU/branch/customer
+    dimensions inactive separately."""
+    data = request.get_json(silent=True) or {}
+    po_ref = (data.get("po_ref") or "").strip()
+    marked_by = (data.get("marked_by") or "").strip()
+    if not po_ref:
+        return jsonify({"error": "po_ref is required"}), 400
+    try:
+        resp = _bc_api("POST", "/bc/custom/v2/so-buffer/inactive-pos", json={"po_ref": po_ref, "marked_by": marked_by})
+        body, status_code = _proxy_json(resp)
+        return jsonify(body), status_code
+    except requests.RequestException as exc:
+        return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
+
+
+@bp.route("/api/inactive-pos/<doc_id>", methods=["DELETE"])
+def api_unmark_po_inactive(doc_id):
+    """Reactivate a PO previously marked inactive (undo api_mark_po_inactive)."""
+    try:
+        resp = _bc_api("DELETE", f"/bc/custom/v2/so-buffer/inactive-pos/{doc_id}")
+        if resp.status_code == 204:
+            return "", 204
+        body, status_code = _proxy_json(resp)
+        return jsonify(body), status_code
+    except requests.RequestException as exc:
+        return jsonify({"error": f"Could not reach rgmc-bc-api: {exc}"}), 502
+
+
 @bp.route("/api/reference")
 def api_reference():
     """Full resolution history for one SKU code / branch name / customer name — every

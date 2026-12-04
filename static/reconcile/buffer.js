@@ -1187,9 +1187,11 @@ import { activateActionTab } from "./tabs.js";
       row.innerHTML = `
         <div class="order-row-head">
           <span class="order-ref">${escapeHtml(header.poRefNumber || order.id)}</span>
+          ${order.destination === "mssql_only" ? `<span class="group-destination-badge destination-mssql-only">MSSQL only — never reaches BC</span>` : ""}
           <span class="order-badge ${r.ready ? "ready" : "pending"}">
             ${r.ready ? "All links resolved" : "Unresolved links remain"}
           </span>
+          <button class="btn-mark-inactive btn-mark-order-inactive" type="button">Mark Inactive</button>
         </div>
         <div class="order-detail">
           Customer: ${escapeHtml(header.customerName || "—")} &middot;
@@ -1205,6 +1207,25 @@ import { activateActionTab } from "./tabs.js";
         </div>
         <div class="order-error">${escapeHtml(order.last_error || "")}</div>
       `;
+      const poRef = header.poRefNumber || order.id;
+      row.querySelector(".btn-mark-order-inactive").addEventListener("click", async (e) => {
+        const btn = e.currentTarget;
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/inactive-pos", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ po_ref: poRef, marked_by: getEmployeeDetails().employee_name }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Could not mark inactive");
+          setBufferStatus(`Marked PO ${poRef} inactive — reload the buffer to see it cleared.`);
+          btn.textContent = "Marked inactive";
+        } catch (err) {
+          setBufferStatus(`Could not mark PO ${poRef} inactive: ${err.message}`, true);
+          btn.disabled = false;
+        }
+      });
       panel.appendChild(row);
     });
   }

@@ -427,7 +427,20 @@ def _build_buffer_response(company: str, recover: bool):
     inactive_body, inactive_status = _proxy_json(inactive_resp)
     inactive_skus = inactive_body.get("data", []) if inactive_status == 200 else []
 
-    orders = orders_body.get("data", [])
+    inactive_pos_resp = _bc_api("GET", "/bc/custom/v2/so-buffer/inactive-pos")
+    inactive_pos_body, inactive_pos_status = _proxy_json(inactive_pos_resp)
+    inactive_pos_rows = inactive_pos_body.get("data", []) if inactive_pos_status == 200 else []
+    inactive_po_refs = {(row.get("po_ref") or "").strip().upper() for row in inactive_pos_rows}
+
+    # Whole-PO exclusion, applied BEFORE grouping -- a PO marked inactive here never
+    # contributes any of its lines/branch/customer to the Items/Branch/Customer/UOM
+    # tabs at all (coarser than per-SKU inactive marking), and is split out into its
+    # own orders_inactive list the same way sku_inactive separates inactive SKUs from
+    # the active Items (SKU) tab.
+    all_orders = orders_body.get("data", [])
+    orders = [o for o in all_orders if ((o.get("header") or {}).get("poRefNumber") or "").strip().upper() not in inactive_po_refs]
+    orders_inactive = [o for o in all_orders if ((o.get("header") or {}).get("poRefNumber") or "").strip().upper() in inactive_po_refs]
+
     bq_origin_by_ref = None
     if recover:
         _recover_missing_lines(orders)
@@ -440,6 +453,8 @@ def _build_buffer_response(company: str, recover: bool):
     return {
         "company": company,
         "order_count": len(orders),
+        "orders_inactive": orders_inactive,
+        "inactive_pos": inactive_pos_rows,
         "orders": orders,
         "groups": _group_buffer(orders, overrides, inactive_skus, bq_origin_by_ref),
     }, 200
