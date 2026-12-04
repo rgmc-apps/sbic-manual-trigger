@@ -184,13 +184,21 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
         po_ref = header.get("poRefNumber") or buffer_id
         branch_name = (header.get("customerBranchName") or "").strip()
         customer_name = (header.get("customerName") or "").strip()
-        # TRUE origin first (bq_origin_by_ref, keyed by po_ref) -- falls back to the
-        # buffer doc's own, sometimes-wrong header.companyName only when BigQuery has
-        # no row for this ref at all (e.g. manually encoded, never through Document
-        # AI). See _order_destination's own docstring for why the buffer doc's own
-        # tag can't be trusted alone.
-        origin_company_name = (bq_origin_by_ref or {}).get(po_ref) or header.get("companyName")
-        destination = _order_destination(origin_company_name)
+        # Three tiers, most-trustworthy first: (1) the buffer doc's OWN "destination"
+        # field, stamped at save time by rgmc-worker-pool's so_buffer.save_failed_order
+        # via config.BC_HANDOFF_COMPANY_MAP -- the authoritative routing rule itself,
+        # present on every order buffered from here on; (2) a fresh BigQuery
+        # int_document_ai lookup (bq_origin_by_ref, keyed by po_ref) for an older
+        # buffer doc saved before that stamp existed; (3) the buffer doc's own,
+        # sometimes-wrong header.companyName as a last resort when BigQuery has no
+        # row at all (e.g. manually encoded, never through Document AI). See
+        # _order_destination's own docstring for why tier 3 alone can't be trusted.
+        stamped_destination = (order.get("destination") or "").strip()
+        if stamped_destination in ("bc", "mssql_only", "unknown"):
+            destination = stamped_destination
+        else:
+            origin_company_name = (bq_origin_by_ref or {}).get(po_ref) or header.get("companyName")
+            destination = _order_destination(origin_company_name)
 
         if branch_name:
             # Destination folded into the dict key (not just a tag) -- the same raw
