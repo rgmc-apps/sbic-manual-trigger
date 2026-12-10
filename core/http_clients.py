@@ -19,19 +19,36 @@ from .config import BC_API_BASE, GCP_API_BASE, API_TIMEOUT
 _RETRYABLE_STATUS = (502, 503, 504)
 _RETRY_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = 1.5
+# A failed attempt that already burned most of its own timeout budget before failing
+# (a clean 5xx or a raised timeout exception) is a deterministic slow call, not a
+# transient blip — confirmed live against /bigquery_routes/document-ai/search
+# (int_document_ai is a dbt VIEW that re-scans its entire history on every call, per
+# rgmc-worker-pool's bigquery_bridge.py, so the same query takes roughly the same long
+# time every time). Retrying that just re-runs the same slow work and multiplies the
+# wait for no benefit — a 93s single-day search could become a 280s+ wait across 3
+# attempts. Only retry a failure that arrived FAST (a real transient gateway hiccup).
+_SLOW_FAILURE_FRACTION = 0.5
 
 
 def _request_with_retry(method: str, url: str, **kwargs) -> requests.Response:
+    timeout = kwargs.get("timeout", API_TIMEOUT)
     for attempt in range(_RETRY_ATTEMPTS):
         last_attempt = attempt == _RETRY_ATTEMPTS - 1
+        started = time.monotonic()
         try:
             resp = requests.request(method, url, **kwargs)
         except requests.RequestException:
-            if method.upper() != "GET" or last_attempt:
+            elapsed = time.monotonic() - started
+            if method.upper() != "GET" or last_attempt or elapsed >= timeout * _SLOW_FAILURE_FRACTION:
                 raise
             time.sleep(_RETRY_BACKOFF_SECONDS)
             continue
-        if resp.status_code in _RETRYABLE_STATUS and not last_attempt:
+        elapsed = time.monotonic() - started
+        if (
+            resp.status_code in _RETRYABLE_STATUS
+            and not last_attempt
+            and elapsed < timeout * _SLOW_FAILURE_FRACTION
+        ):
             time.sleep(_RETRY_BACKOFF_SECONDS)
             continue
         return resp

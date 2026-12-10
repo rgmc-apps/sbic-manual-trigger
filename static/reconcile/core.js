@@ -72,13 +72,28 @@
   refreshGate();
 
   // ── Button loading spinner (caller still manages .disabled separately) ────
+  // Ticks elapsed time into the label once loading starts — every caller of this
+  // (BigQuery Lookup, Missing Items, Customer/Ship-to Mismatch, Dashboard search, and
+  // their History sub-tabs) hits the same int_document_ai-backed endpoint, which can
+  // legitimately take 60-100s+ (a dbt VIEW that re-scans its entire history per call —
+  // see rgmc-worker-pool's bigquery_bridge.py). A bare "Searching…" with no feedback
+  // for that long reads as hung; per PRODUCT.md, long waits must stay honest about
+  // real elapsed time rather than a static label.
   export function setBtnLoading(spinnerId, labelId, loading, loadingText) {
     const spinner = document.getElementById(spinnerId);
     const label = document.getElementById(labelId);
     spinner.classList.toggle("hidden", !loading);
+    if (label._loadingTicker) {
+      clearInterval(label._loadingTicker);
+      label._loadingTicker = null;
+    }
     if (loading) {
       if (!label.dataset.origLabel) label.dataset.origLabel = label.textContent;
-      label.textContent = loadingText;
+      const startedAt = Date.now();
+      label.textContent = `${loadingText} · ${formatElapsed(0)}`;
+      label._loadingTicker = setInterval(() => {
+        label.textContent = `${loadingText} · ${formatElapsed(Date.now() - startedAt)}`;
+      }, 1000);
     } else if (label.dataset.origLabel) {
       label.textContent = label.dataset.origLabel;
     }

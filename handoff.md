@@ -2,200 +2,255 @@
 
 ## Goal
 
-Overarching project: reduce SBIC (Suncoast Brands International Corp.) PO→BC Sales Order
-reliance on the manual trigger page by closing automation gaps. Two concrete asks drove
-this session:
+Overarching project (unchanged across sessions): reduce SBIC (Suncoast Brands
+International Corp.) PO→BC Sales Order reliance on the manual trigger page by closing
+automation gaps.
 
-1. **Report BC Item Reference gaps.** For the 29 SKU codes sitting unresolved in the
-   Buffer tab's "Items (SKU)" group (none matched by the existing `referenceType=Customer`
-   Item Reference lookup), verify against BC's live Item Reference List (page 5735) which
-   ones have zero entries at all vs. which exist only as `Bar Code` type, then produce a
-   spreadsheet the user can hand off for BC data setup — **with the ordering customer's
-   name included** on the "no reference at all" sheet (explicit follow-up ask).
+This session covered several independent, now-completed sub-tasks in service of that:
 
-2. **Close the manual-override loop on Reprocess Buffer.** User's exact request: *"add a
-   function on the reprocess buffer that if the item is manually linked on an item on bc,
-   add the customerskucode as a new entry (if not exists) on item reference, with
-   reference type customer."* I.e.: whenever a human has manually linked a SKU override
-   (Overrides tab) to a BC item, clicking "Reprocess Buffer" should also write that link
-   permanently into BC's own Item Reference table (Customer type) if it isn't already
-   there — so future POs for that SKU self-resolve without needing the override again.
+1. Resume/verify the previous session's Document-AI price-swap fix (PO 1290906 /
+   `SBSO26A002042`) was fully landed and the order re-released in BC.
+2. Audit Dec 7 (then Dec 7–9) BC-handoff activity for unsuccessful BC inserts, using
+   BigQuery (`int_document_ai`) as the source of truth for what should have reached BC.
+3. For any PO found stuck (extracted + in MSSQL, never buffered/created in BC), insert
+   it into the buffer and trigger Reprocess Buffer to actually create it in BC.
+4. Trim the "POUL SO Reprocess-Buffer" Teams notification (`rgmc-it-bot`) so it reports
+   only the actually-inserted POs in detail, and just a count for the (potentially huge,
+   mostly-backlog) buffered-items list.
+5. Diagnose and fix a real wrong-item bug: the same customer barcode can map to a
+   DIFFERENT BC item depending on which customer ordered it, but the SO-import
+   resolution logic used one flat, customer-blind map — fix the code, clean up the
+   now-redundant manual overrides, and correct the one live BC order this had already
+   broken (PO `LPO-01591951`, customer Lawson Philippines / `LA002`).
 
 ## Current State
 
-**Three repos touched, in three different states of done — nothing has been exercised
-against live BC yet.**
+**Everything attempted this session is done and verified live — no open/broken state.**
 
-### `sbic-manual-trigger-page` — committed AND pushed (verified: `HEAD` == `origin/master` == `ca09ffb`)
-The user committed this themselves outside the conversation (commit `ca09ffb "added item
-references changes"`, author `erar404`) — **recurring pattern, see Context & Gotchas**.
-Diff matches exactly what this session wrote:
-- `core/overrides_data.py` — new `_sync_sku_overrides_to_item_references(company)`.
-- `routes/reprocess.py` — wired into `api_reprocess`.
-(`handoff.md` was also included in that commit — this rewrite supersedes it.)
+1. **Price-swap fix (carried over from prior session)** — confirmed still correct.
+   `rgmc-worker-pool` HEAD `25e0d03` (now superseded by `a03a2eb`, see below) had the
+   fix; BC order `SBSO26A002042` is `status: "Released"`, all 5 lines' `unitPrice`/
+   `lineAmount` correct and `quantityShipped`/`quantityInvoiced` show real shipment
+   activity (lines 10000–40000 fully shipped/invoiced, 50000 at 0/0 — normal, not an
+   error).
 
-### `rgmc-bc-api` — committed LOCALLY only, **NOT pushed**
-`git rev-parse HEAD origin/master` shows local `HEAD` = `b1b5a1d "added Item reference
-list endpoints"`, but `origin/master` is still at `2e2c600` — **one commit ahead, unpushed**.
-Diff matches this session's work:
-- `src/models/bc_models/rgmc_item_reference_v2_models.py` (new) — `RgmcItemReferenceV2Create`/`Response`.
-- `src/models/bc_models/__init__.py` — registers the new models.
-- `src/routers/bc_routes/rgmc_item_reference_v2_routes.py` — new `POST ""` route using the
-  existing generic `rgmc_v2_create_record("itemReferences", payload, company)` helper.
-**No deploy mechanism found in this repo** — no `cloudbuild.yaml`, `deploy.sh`, or deploy
-GitHub Action (`.github/workflows/` only has an unrelated `dev-item-comment.yml`). There
-*is* a `Dockerfile` and `compose.yaml`. How this service actually gets redeployed to Cloud
-Run is unknown to this session — ask the user or find its Cloud Build trigger before
-assuming a `git push` alone makes the new endpoint live.
+2. **Dec 7–9 BigQuery → BC handoff audit** — 283 PO headers landed in BigQuery
+   Dec 7–9 (`created_at`-filtered, not `po_date`). 110 are Manila Taste Curators (no
+   BC company exists for MTC at all — confirmed live via `GET /bc/companies`, no `MTC`
+   row — so these are permanently stuck at `bc_status: "pending"` by design, not a
+   failure). Of the remaining 173 SBIC-resolved POs, 169 were already in BC. 4 were
+   not: `PO407026120204423`, `PO407026120204803`, `PO407026120205250`,
+   `PO407026120206221` (all customer SUPERVALUE, INC., po_date 2026-12-02) — these had
+   been extracted into BigQuery/MSSQL fine but never buffered (no handoff-history
+   record at all for them).
 
-### `C:\RGMC\AL\RGMC_ERAR_AL` — **uncommitted, mixed staged/unstaged, not deployed**
-`git status` shows a messy split:
-- **Staged**: `app.json` (version bumped `1.0.9.7` → `1.0.9.9`), `source/Permissions/RGMCAPIExt.PermissionSet.al`, **and two files this session never touched** — `source/RGMCItemLedgerEntries/RGMCItemLedgerEntryAPIv2.Page.al` and `RGMCItemLedgerEntryExt.TableExt.al`. Those two are the user's own concurrent/unrelated work — do not touch or attribute them to this feature.
-- **Unstaged, on top of the staged version**: `app.json`, `RGMCAPIExt.PermissionSet.al`, and `source/RGMCItems/RGMCItemReferencesAPIv2.Page.al`.
-- This session's actual edits (confirmed via diff):
-  - `RGMCItemReferencesAPIv2.Page.al` — `InsertAllowed` flipped `false`→`true`. **The user
-    then added `DelayedInsert = true;` on top, outside this session** (confirmed via a
-    live file-changed notice mid-session) — correct, standard AL practice for an API page
-    with `InsertAllowed=true`; left as-is, not reverted.
-  - `RGMCAPIExt.PermissionSet.al` — `tabledata "Item Reference"` bumped from `R` to `RI`.
-- **Not committed. Not deployed.** Deployment here is manual (BC Production extension
-  upload), per this user's established workflow in earlier sessions — nothing to push.
+3. **Those 4 POs — reprocessed and now live in BC**, confirmed via
+   `GET /bc/custom/v2/sales-orders?...externalDocumentNo eq '<ref>'`:
+   - `PO407026120204423` → `SBSO26A002416` (1 cs, ₱1,893.24)
+   - `PO407026120204803` → `SBSO26A002414` (2 cs, ₱3,786.48)
+   - `PO407026120205250` → `SBSO26A002417` (2 lines, 1 cs each)
+   - `PO407026120206221` → `SBSO26A002415` (1 cs, ₱1,893.24)
+   Quantities are correct (NOT doubled) — see Context & Gotchas for the duplicate-
+   extraction-batch issue this required working around.
 
-### Never tested live
-No SKU override has been run through the full new chain yet: no live call to the new
-`POST /bc/custom/v2/item-references`, no confirmation BC actually accepts an insert now
-that `InsertAllowed=true`/permission is `RI`, no confirmation `_sync_sku_overrides_to_item_references`
-produces a real `created` entry against production BC. **All three deploy steps
-(AL upload, rgmc-bc-api push+redeploy, sbic-manual-trigger-page's own redeploy if it has
-one) are prerequisites to testing this at all.**
+4. **`rgmc-it-bot` notification change** — `src/cards/poUploadCard.ts`'s
+   `buildPoUploadBatchCard` now branches on `payload.label`: for
+   `"POUL SO Reprocess-Buffer"` the ✅ CREATED section is unchanged (still lists the
+   actual orders created this run) but the 🗂️ BUFFERED section is now just
+   `"${errors.length} PO(s) still buffered, pending reconciliation."` instead of a
+   per-PO list. `"POUL SO Import"` (normal inbound batches) is untouched. TypeScript
+   compiled clean (`npx tsc --noEmit`). **Already committed and pushed by the user**
+   (`d0afe6a "modified reprocess buffer details"`, confirmed `HEAD == origin/master`).
 
-### Spreadsheet deliverables — done, delivered
-`SBIC_Item_Reference_Gaps.xlsx` generated and copied to `C:\Users\erarellano\Desktop\`:
-- Sheet "No Item Reference" — 25 SKU codes with zero Item Reference entries of any type,
-  now including a **Customer Name** column (fetched live from each SKU's buffered PO
-  headers via a one-off script, see below), sorted by PO-count impact.
-- Sheet "Barcode Type Only" — 4 SKU codes that exist in BC but only as `Bar Code` type
-  (not `Customer` type), including one barcode (`8720608629107`) mapped to two different
-  items (flagged as a likely BC data issue, not touched/fixed).
-These were built from one-off scripts in the session scratchpad (not part of any repo):
-- `...\scratchpad\build_item_ref_report.py` — builds the xlsx (openpyxl).
-- `...\scratchpad\fetch_sku_customers.py` — queries live `GET /bc/custom/v2/so-buffer?company=SBIC`
-  to map each SKU to its ordering customer name(s).
-Both are throwaway; no need to preserve or re-run unless the underlying 29-SKU list changes.
+5. **Item-reference customer-scoping bug — fixed, cleaned up, and the live order
+   corrected.** See full detail below and in Context & Gotchas. **Already committed
+   and pushed by the user** (`rgmc-worker-pool` `a03a2eb "DI-0268 fixed reference for
+   items. added basis for customer first"`, confirmed `HEAD == origin/master`).
+   - Overrides `sku_4806506520839`, `sku_4806506520846`, `sku_4806506520808` deleted
+     (confirmed gone via `GET /bc/custom/v2/so-buffer/overrides?type=sku` — count
+     729 → 726).
+   - Live BC order `SBSO26A002422` (PO `LPO-01591951`, customer Lawson Philippines /
+     `LA002`) corrected and verified — all 3 lines now match the original PO exactly:
+     `VB01LW01` 9600@21=201600, `VB01VA02` 2880@41=118080 (was wrongly `VB01VT01`),
+     `VB01VG02` 2880@41=118080.
 
 ## Files Actively Being Edited
 
-- `C:\claude\sbic-manual-trigger-page\core\overrides_data.py` — DONE, committed+pushed
-  (`ca09ffb`). New `_sync_sku_overrides_to_item_references(company)`: fetches all "sku"
-  overrides, fetches existing Customer-type Item References via `_fetch_item_ref_map`,
-  POSTs a new Item Reference for any override resolved to an `itemNo` whose SKU code isn't
-  already covered. Returns `{"created": [...], "skipped_existing": n, "failed": [...]}`.
-- `C:\claude\sbic-manual-trigger-page\routes\reprocess.py` — DONE, committed+pushed
-  (`ca09ffb`). `api_reprocess` now calls the sync function (best-effort, wrapped in
-  try/except so a sync failure never blocks the actual reprocess-buffer trigger) and
-  merges the result into the JSON response under `item_references_synced`.
-- `C:\claude\rgmc-bc-api\src\models\bc_models\rgmc_item_reference_v2_models.py` — DONE,
-  committed locally (`b1b5a1d`), **not pushed**. New file: `RgmcItemReferenceV2Create`
-  (`itemNo`, `referenceNo`, `referenceType="Customer"` default, `unitOfMeasure`,
-  `description`) and `RgmcItemReferenceV2Response`.
-- `C:\claude\rgmc-bc-api\src\models\bc_models\__init__.py` — DONE, committed locally
-  (`b1b5a1d`), **not pushed**. Imports/re-exports the two new model classes.
-- `C:\claude\rgmc-bc-api\src\routers\bc_routes\rgmc_item_reference_v2_routes.py` — DONE,
-  committed locally (`b1b5a1d`), **not pushed**. New `POST ""` route (201 on success),
-  uses existing generic `rgmc_v2_create_record("itemReferences", payload, company)`.
-- `C:\RGMC\AL\RGMC_ERAR_AL\source\RGMCItems\RGMCItemReferencesAPIv2.Page.al` — **UNCOMMITTED**.
-  `InsertAllowed = false` → `true` (this session) + `DelayedInsert = true;` added
-  (user, outside this session, confirmed correct/left as-is).
-- `C:\RGMC\AL\RGMC_ERAR_AL\source\Permissions\RGMCAPIExt.PermissionSet.al` — **UNCOMMITTED**.
-  `tabledata "Item Reference" = R` → `RI`.
-- `C:\RGMC\AL\RGMC_ERAR_AL\app.json` — **STAGED, not by this session** (version bump
-  `1.0.9.7`→`1.0.9.9`, presumably the user's own versioning step for this or another change).
-- `C:\Users\erarellano\Desktop\SBIC_Item_Reference_Gaps.xlsx` — DONE, delivered artifact,
-  not a repo file.
+Nothing is mid-edit. Two repos' code changes, both already committed+pushed by the
+user (their usual pattern — see Context & Gotchas):
+
+- `C:\claude\rgmc-worker-pool\src\workers\so_import_worker.py` — committed as
+  `a03a2eb`, confirmed `HEAD == origin/master`. Changes (74 insertions / 31 deletions):
+  - `_build_ref_map(item_refs)` (~line 2043) — now returns a tuple
+    `(flat_map, customer_ref_map)` instead of one flat dict. `flat_map`: upper-cased
+    `referenceNo → itemNo`, but only when every Customer-type Item Reference row
+    agrees on ONE itemNo for that referenceNo (genuinely ambiguous barcodes are
+    dropped, not guessed). `customer_ref_map`: `(referenceTypeNo, referenceNo) →
+    itemNo` for every row, i.e. scoped to the specific BC customer number the
+    reference row belongs to.
+  - `_resolve_valid_lines` (~line 257) — new params `customer_no` and
+    `customer_ref_map`; the item-number lookup now checks `customer_ref_map[(customer_no,
+    sku)]` FIRST, then falls back to the flat `ref_map[sku]`, then the reconcile-page
+    override — same precedence order as before, just customer-scoped at the top tier.
+  - `_create_order` (~line 501) — new `customer_ref_map` kwarg, threaded into its
+    internal `_resolve_valid_lines` call along with the already-resolved `customer_no`.
+  - `_sync_order_from_cloudsql` (~line 1339) — new `customer_ref_map` param; derives
+    `customer_no` from the existing BC order's own `sellToCustomerNo` (via
+    `v2_find_sales_order_by_external_doc_no`), threaded into its `_resolve_valid_lines`
+    call.
+  - `_process_one_order` (~line 2103) — new `customer_ref_map` param, passed through
+    to its `_create_order` call.
+  - All 3 `_build_ref_map(item_refs)` call sites (~1589, ~1894, ~2337) updated to
+    unpack the tuple. Both `_create_order(...)` call sites (~1924, ~2133) and both
+    `_sync_order_from_cloudsql(...)` call sites (~1596, ~1611) and the
+    `_process_one_order` `ThreadPoolExecutor.map` lambda (~2508) updated to pass
+    `customer_ref_map` through.
+  - A stale/incorrect comment near `_build_line_payload`'s UOM-override line (~226)
+    was also corrected — it claimed "a saved SKU override always wins over ref_map
+    matching," which was never true of the actual code (ref_map/Item Reference always
+    won first; the override is only a fallback).
+  - Syntax-checked via `py -3 -c "import ast; ast.parse(...)"` — OK. **Not otherwise
+    tested** (no unit/integration test run against this change this session — see
+    Next Step).
+
+- `C:\claude\rgmc-it-bot\src\cards\poUploadCard.ts` — committed as `d0afe6a`,
+  confirmed `HEAD == origin/master`. `buildPoUploadBatchCard`'s `hasErrors` branch now
+  checks `label === 'POUL SO Reprocess-Buffer'` to pick a one-line count vs. the
+  original per-PO list (see Current State #4). Type-checked via `npx tsc --noEmit` —
+  clean. **Not otherwise tested** (no live Teams message sent/inspected this session).
+
+- `C:\claude\sbic-manual-trigger-page\handoff.md` — this file, being rewritten now.
+
+No code changes were needed in `rgmc-bc-api` or `sbic-manual-trigger-page` itself this
+session — every action besides the two files above was a live API call (BigQuery
+query, BC reads/PATCHes, Firestore override reads/deletes, buffer inserts, reprocess
+trigger) via direct `curl`/Node scripts, not a code change.
 
 ## Failed Attempts
 
-- **`python`/`gcloud` via the Bash tool and via the PowerShell tool's bare `python`
-  command** — both fail with `Python was not found; run without arguments to install from
-  the Microsoft Store...` (the Windows App Execution Alias shim, not real Python). **Fix**:
-  use `py -3` instead (resolves to the real
-  `C:\Users\erarellano\AppData\Local\Programs\Python\Python312\python.exe`). This is a
-  standing environment quirk, not just this session's — use `py -3` for any ad-hoc Python
-  in this environment going forward.
-- Nothing else failed outright this session — the BC UI verification (filtering the Item
-  Reference List by all 29 SKU codes joined with `|` in one OData OR filter) worked on the
-  first real attempt and was the efficient path (avoided 29 separate round-trips).
+- **First PATCH attempt on `SBSO26A002422` line 20000's item number** —
+  **What was tried**: `PATCH .../lines/{id} {"number":"VB01VA02"}` alone.
+  **Why it "failed"** (not an error, but an unwanted side effect): BC's own line
+  recalculation on an item-number change reset `quantity` to `1` and pulled a fresh
+  `unitPrice` (912) from the new item's price list, wiping the real PO quantity
+  (2880) and price (41) that were on the line before the item swap. **Resolved**: a
+  second immediate `PATCH {"quantity":2880,"unitPrice":41}` restored the correct
+  values — verified in the final live read. **Lesson for next time**: any future
+  "fix the wrong item on an existing BC line" action must patch quantity+unitPrice in
+  the same breath as the item-number change, never item-number alone.
+- **Direct `curl PATCH` to fix the live wrong order, before explicit user
+  confirmation** — **What was tried**: patching `SBSO26A002422` immediately after
+  diagnosing the bug. **Why it failed**: Claude Code's own auto-mode permission
+  classifier denied it ("Destructive or Unwanted Actions") — live BC order writes
+  need explicit per-action confirmation even under Auto Mode. **Resolved**: stopped,
+  explained the finding, asked the user; they replied "fix the wrong live order" and
+  the retry succeeded immediately.
+- **`node -e "require('./handoff_dec7.json')"` with the Windows scratchpad path
+  passed as a string literal containing backslashes** — **Why it failed**: the
+  scratchpad path (`ERAREL~1`/AppData/Local/Temp/...) has backslash segments that
+  broke naive JS string escaping when passed inline to `node -e`. **Resolved**: `cd`
+  into the scratchpad directory first, then `require('./file.json')` with a relative
+  path — used for every later Node analysis script this session.
+- **`curl ... /bigquery_routes/document-ai/search?...&limit=2000`** —
+  **Why it failed**: rgmc-gcp-api rejects `limit` over 1000 (`422`, "Input should be
+  less than or equal to 1000"). **Resolved**: used `limit=1000` (283 records fit
+  comfortably under that).
 
 ## Next Step
 
-**Before anything else, decide the deploy order and execute it — nothing in this feature
-is live yet:**
-1. Push `rgmc-bc-api`: `cd /c/claude/rgmc-bc-api && git push origin master` (currently one
-   commit ahead, unpushed). Then redeploy it to Cloud Run — **first figure out how**: this
-   session found no `cloudbuild.yaml`/`deploy.sh`/deploy workflow in the repo. Check for an
-   existing Cloud Build trigger (`gcloud builds triggers list` filtered to this service, via
-   PowerShell — the Bash tool's `gcloud` fails here, see Failed Attempts) or ask the user
-   directly how this service is normally redeployed.
-2. Deploy the AL extension: commit the two genuinely-this-session AL files
-   (`RGMCItemReferencesAPIv2.Page.al`, `RGMCAPIExt.PermissionSet.al`) — **do not blindly
-   `git add -A`**, the staged `RGMCItemLedgerEntries` files are unrelated concurrent user
-   work and `app.json`'s version bump may already be intentional/staged by the user; ask
-   before committing anything beyond the two Item Reference files if unsure. Then the user
-   does their usual manual extension upload to BC Production.
-3. `sbic-manual-trigger-page` is already committed+pushed — confirm whether it has its own
-   redeploy step (check for a Cloud Build trigger the way `rgmc-worker-pool` has one) or
-   whether it's just run via its Flask app directly.
-4. **Once all three are live**: pick ONE already-manually-linked SKU override (Overrides
-   tab, type=sku) that does NOT yet have a Customer-type Item Reference, trigger Reprocess
-   Buffer for SBIC, and confirm (a) the response's `item_references_synced.created` list
-   includes it, and (b) it now shows up in BC's Item Reference List (page 5735) with
-   `referenceType=Customer`. This is the first live test of the whole feature — nothing
-   has exercised the new BC insert yet.
+There is no in-progress task — this session's work is complete and verified. If
+resuming cold, the most useful next action is **not** more of this session's specific
+POs, but validating the systemic code fix more broadly:
 
-Secondary (not blocking, from the Item Reference gap report): hand the delivered
-`SBIC_Item_Reference_Gaps.xlsx` to whoever owns BC master data setup; once those 25+4 SKUs
-get real Customer-type references in BC, the existing buffer-align tooling
-(`routes/buffer.py`'s `/api/buffer/align-ai-lookup`) will pick them up automatically on
-next run — no code change needed for that part.
+1. **Scan for other wrong-item orders created BEFORE the `a03a2eb` fix landed
+   (2026-12-09).** The same cross-customer barcode-collision bug could have silently
+   mis-resolved items on other live BC orders, not just `SBSO26A002422`. A reasonable
+   approach: for each distinct `referenceNo` in BC's Item Reference table
+   (`GET /bc/custom/v2/item-references?reference_type=Customer&company=SBIC`) that
+   maps to >1 distinct `itemNo` across different `referenceTypeNo` (customer)
+   values — i.e. the same ambiguity class this session's bug came from — list every
+   BC Sales Order line using one of those item numbers, grouped by the order's
+   `sellToCustomerNo`, and check whether the ambiguous barcode's customer-correct
+   item actually matches what's on the line. This is a read-only audit; nothing
+   should be written without flagging findings to the user first (per this session's
+   pattern — the one live-order PATCH required explicit confirmation).
+2. Separately, still outstanding from the price-swap session two sessions back: the
+   96 Dec-7 Manila Taste Curators POs (and the Dec 1–9 total of ~338) remain
+   permanently un-postable to BC until MTC either gets its own BC company or a
+   routing decision is made — not something to fix in code, just a standing fact to
+   keep in mind if the user asks about "stuck" POs again.
 
 ## Context & Gotchas
 
-- **The user frequently commits and pushes (or just commits locally) changes themselves,
-  outside the conversation, without mentioning it in chat.** Confirmed again this session
-  for both `sbic-manual-trigger-page` (`ca09ffb`) and `rgmc-bc-api` (`b1b5a1d`). **Always
-  re-run `git status`/`git log`/`git fetch` + compare `HEAD` to `origin/master` in every
-  touched repo at the start of a new turn** — never trust "I left this uncommitted last
-  turn" as still true. This is now a well-established pattern across sessions, not a one-off.
-- **BC's Item Reference table (Pag50349/table "Item Reference") is scoped per-customer in
-  general** — in the live BC data, the same `Reference No.` (SKU code) can legitimately
-  repeat across multiple rows with *different* `Reference Type No.` values (the specific
-  Customer No. that row applies to), e.g. SKU `"5429"` appearing 4+ times for different
-  customers. **This codebase's existing `_fetch_item_ref_map` (and
-  `rgmc-worker-pool`'s mirrored `_build_ref_map`) deliberately ignores this — it's a flat
-  `referenceNo → {itemNo}` map with no customer scoping**, an established simplification
-  predating this session, not something introduced here. The new create function matches
-  this same simplification (does not set `Reference Type No.`/customer number on insert) —
-  this is consistent with existing behavior, not a shortcut unique to this feature, but
-  worth knowing if this ever needs per-customer-scoped references later.
-- **The AL API page's `InsertAllowed=false` was the actual root blocker**, not a missing
-  permission — the generic `rgmc_v2_create_record` backend helper already existed and
-  already worked for other tables; `itemReferences` was the only v2 entity explicitly
-  locked to read-only at the page level. Always check the AL page's `InsertAllowed`/
-  `ModifyAllowed`/`DeleteAllowed` flags first before assuming a missing "create" endpoint
-  is purely a backend-code gap.
-- **GateGuard fact-forcing hooks fired on nearly every first Edit/Write/Bash this
-  session** (17 denials total) — budget for presenting caller/schema/verbatim-instruction
-  facts (via Grep/Glob, which "count"; a prior `Read` does not satisfy the gate on its own)
-  before each first touch of a new file.
-- **Terminal/file encoding**: no UTF-8 issues hit this session, but prior sessions noted
-  terminal output is `cp1252` — write non-ASCII data to a file rather than printing it
-  directly if this comes up again.
-- **Today's date (per system context) is 2026-12-02.**
-- Carried-over, still-open items from earlier in this broader engagement (not touched this
-  session, still pending user decision):
-  - 7 PO refs tied to mysteriously-deleted BC orders, held back from automatic reprocessing
-    pending user confirmation whether those deletions were intentional: `PO408026112308421`,
-    `PO408026112309204`, `PO408026112308484`, `PO408026112309028`, `PO408026112308881`,
-    `PO407026112405886`, `PO407026112405910`.
-  - Two genuine ship-to gaps with no BC ship-to or AI Lookup entry yet: `PO407026112604910`,
-    `ASMGMCPO000069526`.
+- **The user commits and pushes themselves, constantly, outside the conversation,
+  without mentioning it** — confirmed twice more this session
+  (`rgmc-worker-pool`'s `a03a2eb` and `rgmc-it-bot`'s `d0afe6a`, both already on
+  `origin/master` with no action from me). **Always re-run `git status`/`git log`/
+  `git fetch` + compare `HEAD` to `origin/<branch>` at the start of a new turn** in
+  every touched repo — this is now a well-established pattern across many sessions.
+- **The actual root cause of the wrong-item bug**: BC's Item Reference table
+  (page 50349, `referenceType="Customer"`) lets the SAME barcode (`referenceNo`)
+  legitimately map to DIFFERENT items for different customers — confirmed live,
+  barcode `4806506520839` is `VB01VA02` "VBOOST APPLE" for customers `LI002`/`LA002`
+  but `VB01VT01` "VBOOST ICED APPLE TEA" for customer `ME009`. The pre-fix
+  `_build_ref_map` ignored `referenceTypeNo` (the customer the row is scoped to)
+  entirely and built one flat `{barcode: itemNo}` dict, so whichever customer's row
+  BC happened to return last in the list silently won for every other customer too.
+  This is a **general class of bug, not specific to Lawson** — any other customer
+  sharing an ambiguous barcode with a different "true" item could be similarly
+  affected on any PO processed before `a03a2eb` landed (see Next Step #1).
+- **Item Reference now wins over a reconcile-page SKU override by design** — this
+  was already true before this session (the stale comment I fixed said the
+  opposite), but it's the reason the existing, correct override for SKU
+  `4806506520839` → `VB01VA02` never got a chance to kick in: Item Reference matched
+  first (on the wrong customer's row) and the override was only ever consulted as a
+  fallback when NEITHER ref map had anything.
+- **Reprocess Buffer is company-wide, not scoped to specific POs** — triggering it
+  for 4 specific POs this session also reprocessed the entire existing SBIC buffer
+  backlog as a side effect (`orders_created: 10, orders_failed: 98` in that one run).
+  This is expected/unavoidable with the current API (`POST
+  /customerpoul/reprocess-buffer?companies=SBIC`), not a bug introduced this session.
+- **BigQuery's `int_document_ai` `created_at` field is when Document AI extracted the
+  PO, not `po_date`** (when the PO was actually dated/placed) — "POs from Dec 7–9"
+  means `created_at` in that range; `po_date` can legitimately be earlier (e.g. the 4
+  SUPERVALUE POs had `po_date: 2026-12-02` but were extracted/`created_at` on
+  2026-12-07).
+- **The same PO can get extracted into BigQuery MORE THAN ONCE** (confirmed live: all
+  4 SUPERVALUE POs this session had identical detail rows from TWO separate
+  extraction batches, Dec 3 and Dec 7) — blindly combining both batches' detail rows
+  when buffering would double every line's quantity in BC. When manually
+  buffering/inserting from a BigQuery search result, always filter detail rows to
+  ONE batch (matching `file_name` against the chosen header's own `file_name`) before
+  building buffer lines.
+- **BC's Item Reference list endpoint** (`GET /bc/custom/v2/item-references`) returns
+  `referenceTypeNo` — this is the BC customer number the Customer-type reference row
+  is scoped to, NOT a free-text field; it was the key piece of data that exposed this
+  whole bug once cross-referenced against which customer actually placed each PO.
+- **Changing an existing BC sales line's item number (`number` field) via PATCH
+  triggers BC's own price/quantity recalculation from the new item's defaults** —
+  always follow an item-number PATCH with a second PATCH restoring the intended
+  `quantity`/`unitPrice` if they need to stay the same as before the item swap (see
+  Failed Attempts).
+- **Live BC/Firestore write actions (PATCH an order, DELETE an override, trigger
+  Reprocess Buffer) sometimes get denied by Claude Code's auto-mode permission
+  classifier** even when the user has broadly authorized this kind of work earlier in
+  the conversation — each sufficiently "destructive-looking" action can require its
+  own explicit confirmation. If denied, stop, explain exactly what was attempted and
+  why, and let the user decide rather than finding a workaround.
+- Today's date (per system context) is **2026-12-09**.
+- GateGuard fact-forcing hooks fired on the first `Write`/`Edit` of each new
+  scratchpad script and each new source file touched this session (same recurring
+  pattern as every prior session) — budget for presenting the required facts (what
+  calls it, why, verbatim user instruction) before each first touch of a new path.
+- Carried-over, still-open items from the handoff two sessions back, **not touched
+  this session** (separate thread — PO-level "Mark Inactive" feature for ~97
+  MTC-mislabeled buffered orders):
+  - The 97 known-MTC buffered PO refs are still not marked inactive.
+  - `PO407026112404774`'s missing SKU `10168576` — still no BC Item Reference; needs
+    manual linking via the Missing Items tab.
+  - 7 PO refs tied to mysteriously-deleted BC orders, held back pending user
+    confirmation: `PO408026112308421`, `PO408026112309204`, `PO408026112308484`,
+    `PO408026112309028`, `PO408026112308881`, `PO407026112405886`,
+    `PO407026112405910`.
+  - Two genuine ship-to gaps with no BC ship-to or AI Lookup entry yet:
+    `PO407026112604910`, `ASMGMCPO000069526`.

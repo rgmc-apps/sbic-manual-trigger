@@ -89,13 +89,33 @@
     statusLine.classList.toggle("error", !!isError);
   }
 
+  // Mirrors reconcile/core.js's formatElapsed — this page has its own separate bundle,
+  // not a shared import, so the 2-line helper is duplicated rather than pulling in a
+  // cross-page module just for this.
+  function formatElapsed(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  // Ticks elapsed time into the label once loading starts — this page's file search
+  // hits the same int_document_ai-backed BigQuery endpoint an unscoped search can take
+  // well over a minute on (see rgmc-worker-pool's bigquery_bridge.py); a bare
+  // "Searching…" with no feedback that long reads as hung.
   function setBtnLoading(spinnerId, labelId, loading, loadingText) {
     const spinner = document.getElementById(spinnerId);
     const label = document.getElementById(labelId);
     spinner.classList.toggle("hidden", !loading);
+    if (label._loadingTicker) {
+      clearInterval(label._loadingTicker);
+      label._loadingTicker = null;
+    }
     if (loading) {
       if (!label.dataset.origLabel) label.dataset.origLabel = label.textContent;
-      label.textContent = loadingText;
+      const startedAt = Date.now();
+      label.textContent = `${loadingText} · ${formatElapsed(0)}`;
+      label._loadingTicker = setInterval(() => {
+        label.textContent = `${loadingText} · ${formatElapsed(Date.now() - startedAt)}`;
+      }, 1000);
     } else if (label.dataset.origLabel) {
       label.textContent = label.dataset.origLabel;
     }
