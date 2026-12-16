@@ -80,7 +80,7 @@ def _insert_mssql_and_log(header: dict, details: list, po_ref: str, file_name: s
     return body, status_code
 
 
-def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: int | None = None) -> None:
+def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: int | None = None) -> dict:
     """Automatic BC-exists + missing-items follow-up, fired right after a retrigger's
     MSSQL insert succeeds — publishes the existing sync-from-cloudsql (backfill missing
     lines onto a BC order that already exists) and backfill-from-cloudsql (create a
@@ -88,22 +88,48 @@ def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: in
     po_refs, instead of leaving BC correct only when a human separately clicks Cloud SQL
     Sync/Backfill on /reconcile.
 
-    Both endpoints just publish a Pub/Sub message and return a run_id immediately — the
-    actual BC work happens moments later in rgmc-worker-pool — so this stays a quick,
-    best-effort fire-and-forget call that never blocks or fails the retrigger response
-    itself (same best-effort convention as the handoff-history logging call above it).
+    Confirmed live 2026-12-16: publishing the message alone is NOT a reliable signal
+    that the BC order actually got created — a batch of POs whose MSSQL insert
+    succeeded here sat with no BC order, no buffer entry, and no error anywhere for
+    over an hour, because the published Pub/Sub message was silently never consumed
+    (most likely racing a worker-pool deploy at that exact moment). The old version of
+    this function published both messages and discarded the run_id, so that loss was
+    completely invisible until manually re-triggered and traced by hand.
+
+    Now polls each run_id to a terminal state (bounded — this still can't block the
+    retrigger response indefinitely) and logs loudly if a run never reaches "done",
+    so a future recurrence shows up in logs/the response body immediately instead of
+    requiring a from-scratch investigation. Returns a status dict per path so callers
+    can surface it to whoever triggered the retrigger, instead of assuming success.
     """
     company = _resolve_bc_company(company_name, company_id)
     if not company or not po_refs:
-        return
+        return {}
     refs_param = ",".join(po_refs)
-    for path in ("/customerpoul/sync-inserted-orders", "/customerpoul/backfill-from-cloudsql"):
+    results: dict = {}
+    for key, path in (("sync", "/customerpoul/sync-inserted-orders"), ("backfill", "/customerpoul/backfill-from-cloudsql")):
         try:
-            _gcp_api("POST", path, params={
+            resp = _gcp_api("POST", path, params={
                 "companies": company, "create_by": "trigger", "po_ref_numbers": refs_param,
             }, timeout=15)
+            body, status_code = _proxy_json(resp)
         except requests.RequestException as exc:
-            current_app.logger.warning(f"_trigger_bc_followup: {path} failed for po_refs={refs_param}: {exc}")
+            current_app.logger.error(f"_trigger_bc_followup: {path} failed to publish for po_refs={refs_param}: {exc}")
+            results[key] = {"status": "error", "error": str(exc)}
+            continue
+        run_id = body.get("run_id") if status_code == 200 and isinstance(body, dict) else None
+        if not run_id:
+            current_app.logger.error(f"_trigger_bc_followup: {path} returned no run_id for po_refs={refs_param}: {body}")
+            results[key] = {"status": "error", "error": "no run_id returned"}
+            continue
+        result = _poll_reprocess_run(run_id, timeout_s=25)
+        results[key] = result
+        if result.get("status") != "done":
+            current_app.logger.error(
+                f"_trigger_bc_followup: {path} run_id={run_id} never reached 'done' "
+                f"for po_refs={refs_param} — last known status: {result}"
+            )
+    return results
 
 
 def _poll_reprocess_run(run_id: str, timeout_s: float = 20, interval_s: float = 1) -> dict:

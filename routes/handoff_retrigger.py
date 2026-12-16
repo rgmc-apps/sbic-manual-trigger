@@ -332,7 +332,7 @@ def _retrigger_mssql_core(po_ref: str) -> tuple[dict, int]:
 
     body, status_code = _cleanup_and_reinsert_po(po_ref, header, details, file_name)
     if isinstance(body, dict) and body.get("mssql_status") == "inserted":
-        _trigger_bc_followup(header.get("company_name"), [po_ref])
+        body["bc_followup"] = _trigger_bc_followup(header.get("company_name"), [po_ref])
     return body, status_code
 
 
@@ -468,13 +468,16 @@ def api_handoff_history_retrigger_mssql_batch():
             if company:
                 successful_refs_by_company.setdefault(company, []).append(po_ref)
 
-    for company, refs in successful_refs_by_company.items():
-        _trigger_bc_followup(company, refs)
+    bc_followup_by_company = {
+        company: _trigger_bc_followup(company, refs)
+        for company, refs in successful_refs_by_company.items()
+    }
 
     return jsonify({
         "data": results, "total": len(results),
         "ok_count": sum(1 for r in results if r["status"] == "success"),
         "error_count": sum(1 for r in results if r["status"] in ("error", "not_promoted")),
+        "bc_followup": bc_followup_by_company,
     })
 
 
