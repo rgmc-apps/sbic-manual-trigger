@@ -332,7 +332,12 @@ def _retrigger_mssql_core(po_ref: str) -> tuple[dict, int]:
 
     body, status_code = _cleanup_and_reinsert_po(po_ref, header, details, file_name)
     if isinstance(body, dict) and body.get("mssql_status") == "inserted":
-        body["bc_followup"] = _trigger_bc_followup(header.get("company_name"), [po_ref])
+        # The PO's real createBy (not necessarily "trigger") — see
+        # _trigger_bc_followup's own docstring for why this must be fetched fresh
+        # rather than relying on its default.
+        promoted_header, _ = _fetch_from_customerpoul(po_ref)
+        effective_create_by = (promoted_header or {}).get("create_by") or "trigger"
+        body["bc_followup"] = _trigger_bc_followup(header.get("company_name"), [po_ref], create_by=effective_create_by)
     return body, status_code
 
 
@@ -468,10 +473,32 @@ def api_handoff_history_retrigger_mssql_batch():
             if company:
                 successful_refs_by_company.setdefault(company, []).append(po_ref)
 
-    bc_followup_by_company = {
-        company: _trigger_bc_followup(company, refs)
-        for company, refs in successful_refs_by_company.items()
+    # Group by (company, create_by) before firing the BC follow-up — a batch can mix
+    # POs from different intake paths (bc_direct_handoff, a bypass_insert_*/
+    # workaround_bypass_* one-off, the plain automated bridge, etc.), each with its own
+    # createBy already stamped on its CustomerPOUL row, and _trigger_bc_followup's
+    # create_by filter must match that exact value per PO or it silently matches zero
+    # rows (see its docstring). One extra read-only lookup per successful ref, cheap
+    # next to the cleanup+reinsert each one already went through above.
+    successful_refs = [ref for refs in successful_refs_by_company.values() for ref in refs]
+    with ThreadPoolExecutor(max_workers=min(20, len(successful_refs) or 1)) as ex:
+        promoted_headers = list(ex.map(lambda ref: _fetch_from_customerpoul(ref)[0], successful_refs))
+    create_by_for_ref = {
+        ref: (h or {}).get("create_by") or "trigger"
+        for ref, h in zip(successful_refs, promoted_headers)
     }
+
+    grouped_for_followup: dict[tuple[str, str], list[str]] = {}
+    for company, refs in successful_refs_by_company.items():
+        for ref in refs:
+            grouped_for_followup.setdefault((company, create_by_for_ref.get(ref, "trigger")), []).append(ref)
+
+    bc_followup_by_company: dict[str, list[dict]] = {}
+    for (company, create_by), refs in grouped_for_followup.items():
+        result = _trigger_bc_followup(company, refs, create_by=create_by)
+        result["create_by"] = create_by
+        result["po_refs"] = refs
+        bc_followup_by_company.setdefault(company, []).append(result)
 
     return jsonify({
         "data": results, "total": len(results),

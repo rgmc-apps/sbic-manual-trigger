@@ -80,7 +80,8 @@ def _insert_mssql_and_log(header: dict, details: list, po_ref: str, file_name: s
     return body, status_code
 
 
-def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: int | None = None) -> dict:
+def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: int | None = None,
+                          create_by: str = "trigger") -> dict:
     """Automatic BC-exists + missing-items follow-up, fired right after a retrigger's
     MSSQL insert succeeds — publishes the existing sync-from-cloudsql (backfill missing
     lines onto a BC order that already exists) and backfill-from-cloudsql (create a
@@ -101,6 +102,19 @@ def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: in
     so a future recurrence shows up in logs/the response body immediately instead of
     requiring a from-scratch investigation. Returns a status dict per path so callers
     can surface it to whoever triggered the retrigger, instead of assuming success.
+
+    create_by defaults to "trigger" (the plain automated-bridge path's own createBy),
+    but a retrigger's PO can already have a DIFFERENT createBy stamped on its existing
+    CustomerPOUL header (e.g. "bc_direct_handoff", a "bypass_insert_*"/
+    "workaround_bypass_*" one-off, etc.) — rgmc-worker-pool's fetch_customerpoul_by_
+    create_by filters by this value FIRST, so passing the literal default against a
+    row stamped with anything else silently matches zero rows while still reporting
+    "done" (same failure mode _retrigger_bc_only_core's own docstring already
+    describes and works around). Confirmed live 2026-12-17 on PO 10180186: this
+    function's default-"trigger" call reported done/all-zero even though the order was
+    genuinely missing a line, and only a second, explicit "Retrigger BC only" call
+    (which passes the PO's own stored createBy) actually added it. Callers should
+    fetch and pass the PO's real createBy whenever they have it.
     """
     company = _resolve_bc_company(company_name, company_id)
     if not company or not po_refs:
@@ -110,7 +124,7 @@ def _trigger_bc_followup(company_name: str | None, po_refs: list, company_id: in
     for key, path in (("sync", "/customerpoul/sync-inserted-orders"), ("backfill", "/customerpoul/backfill-from-cloudsql")):
         try:
             resp = _gcp_api("POST", path, params={
-                "companies": company, "create_by": "trigger", "po_ref_numbers": refs_param,
+                "companies": company, "create_by": create_by, "po_ref_numbers": refs_param,
             }, timeout=15)
             body, status_code = _proxy_json(resp)
         except requests.RequestException as exc:
