@@ -676,42 +676,60 @@ import { activateActionTab } from "./tabs.js";
     const toggleBtn = row.querySelector(".btn-link-toggle");
     const unlinkBtn = row.querySelector(".btn-unlink");
     const markInactiveBtn = row.querySelector(".btn-mark-inactive");
+    const flagDocaiBtn = row.querySelector(".btn-flag-docai");
+
+    // Shared by both buttons below — only the reason and the status-line wording
+    // differ. Reused instead of duplicated so a future third "mark inactive for
+    // reason X" button doesn't have to re-copy this whole state-update dance.
+    async function markSkuInactive(btn, reason, statusVerb) {
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/inactive-skus", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key: group.key, marked_by: getEmployeeDetails().employee_name, reason }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Could not mark inactive");
+
+        const skuList = state.groups.sku;
+        const idx = skuList.indexOf(group);
+        if (idx !== -1) skuList.splice(idx, 1);
+        group.inactive_id = data.id;
+        group.inactive_marked_by = data.marked_by;
+        group.inactive_marked_at = data.marked_at;
+        group.inactive_reason = data.reason;
+        state.groups.sku_inactive.push(group);
+
+        renderGroupsPanel("sku");
+        renderInactivePanel();
+        renderGroupsPanel("branch"); // branch/customer/uom blocked-notes may change — inactive SKUs no longer count against order readiness
+        renderGroupsPanel("customer");
+        renderGroupsPanel("uom");
+        renderOrdersPanel(); // readiness may have changed
+        renderSummary();
+        setBufferStatus(`${statusVerb} "${group.key}".`);
+      } catch (e) {
+        setBufferStatus("Could not mark inactive: " + e.message, true);
+        btn.disabled = false;
+      }
+    }
 
     if (type === "sku") {
       markInactiveBtn.classList.remove("hidden");
-      markInactiveBtn.addEventListener("click", async () => {
-        markInactiveBtn.disabled = true;
-        try {
-          const res = await fetch("/api/inactive-skus", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ key: group.key, marked_by: getEmployeeDetails().employee_name }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || "Could not mark inactive");
+      markInactiveBtn.addEventListener("click", () =>
+        markSkuInactive(markInactiveBtn, "", `Marked`)
+      );
 
-          const skuList = state.groups.sku;
-          const idx = skuList.indexOf(group);
-          if (idx !== -1) skuList.splice(idx, 1);
-          group.inactive_id = data.id;
-          group.inactive_marked_by = data.marked_by;
-          group.inactive_marked_at = data.marked_at;
-          state.groups.sku_inactive.push(group);
-
-          renderGroupsPanel("sku");
-          renderInactivePanel();
-          renderGroupsPanel("branch"); // branch/customer/uom blocked-notes may change — inactive SKUs no longer count against order readiness
-          renderGroupsPanel("customer");
-          renderGroupsPanel("uom");
-          renderOrdersPanel(); // readiness may have changed
-          renderSummary();
-          setBufferStatus(`Marked "${group.key}" inactive.`);
-        } catch (e) {
-          setBufferStatus("Could not mark inactive: " + e.message, true);
-        } finally {
-          markInactiveBtn.disabled = false;
-        }
-      });
+      // Only offered for the exact shape a mis-extracted branch/warehouse label
+      // takes (no SKU code, and either no qty or ₱0 price) — the common case stays
+      // a plain "Mark Inactive" with no extra button to parse.
+      if (group.missing_sku || group.has_nonpositive_qty) {
+        flagDocaiBtn.classList.remove("hidden");
+        flagDocaiBtn.addEventListener("click", () =>
+          markSkuInactive(flagDocaiBtn, "document_ai_mistake", `Flagged as a Document AI error`)
+        );
+      }
     }
 
     // Split… — lets a Customer group's buffered POs be linked to DIFFERENT BC
@@ -1072,7 +1090,9 @@ import { activateActionTab } from "./tabs.js";
         </div>
       </div>
       <div class="group-resolved inactive-marked-by">
-        Marked inactive${group.inactive_marked_by ? ` by ${escapeHtml(group.inactive_marked_by)}` : ""}${group.inactive_marked_at ? ` (${escapeHtml(group.inactive_marked_at)})` : ""}
+        ${group.inactive_reason === "document_ai_mistake"
+          ? `<span class="docai-mistake-badge">Document AI error</span> — not a real item, excluded from reconciliation`
+          : "Marked inactive"}${group.inactive_marked_by ? ` by ${escapeHtml(group.inactive_marked_by)}` : ""}${group.inactive_marked_at ? ` (${escapeHtml(group.inactive_marked_at)})` : ""}
       </div>
       <div class="group-po-refs"></div>
     `;

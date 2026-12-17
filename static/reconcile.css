@@ -501,6 +501,19 @@
 .btn-mark-inactive { color: var(--text-muted); font-size: .72rem; padding: 6px 12px; background: #fff; border: 1.5px solid var(--border); border-radius: 7px; font-weight: 600; cursor: pointer; transition: border-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-out-quart); }
 .btn-mark-inactive:hover { border-color: var(--text-muted); color: var(--text); }
 .btn-mark-inactive:active { transform: scale(.96); }
+.btn-flag-docai { color: #92400e; font-size: .72rem; padding: 6px 12px; background: #fff; border: 1.5px solid color-mix(in srgb, #92400e 40%, transparent); border-radius: 7px; font-weight: 600; cursor: pointer; transition: border-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-out-quart); }
+.btn-flag-docai:hover { border-color: #92400e; background: color-mix(in srgb, #92400e 8%, transparent); }
+.btn-flag-docai:active { transform: scale(.96); }
+.docai-mistake-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: .72rem;
+  font-weight: 600;
+  color: #92400e;
+  background: color-mix(in srgb, #92400e 14%, transparent);
+  border: 1px solid color-mix(in srgb, #92400e 35%, transparent);
+}
 
 .group-row.is-inactive { opacity: .72; }
 .group-row.is-inactive .group-resolved.inactive-marked-by {

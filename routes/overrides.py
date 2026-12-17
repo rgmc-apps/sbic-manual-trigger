@@ -72,14 +72,25 @@ def api_mark_sku_inactive():
 
     Pulls that SKU group out of the Items (SKU) tab and its resolved/total counts
     entirely, into its own Inactive Items tab, until reactivated via DELETE below.
+
+    reason is optional free text classifying WHY this is excluded — e.g.
+    "document_ai_mistake" for a line Document AI mis-extracted from a branch/
+    warehouse label rather than a real product (no SKU code, ₱0 price), as opposed to
+    a genuinely discontinued/wrong item. Surfaced back on the Inactive Items tab so a
+    future reconcile pass can tell the two apart instead of every inactive entry
+    looking the same.
     """
     data = request.get_json(silent=True) or {}
     key = (data.get("key") or "").strip()
     marked_by = (data.get("marked_by") or "").strip()
+    reason = (data.get("reason") or "").strip()
     if not key:
         return jsonify({"error": "key is required"}), 400
     try:
-        resp = _bc_api("POST", "/bc/custom/v2/so-buffer/inactive-skus", json={"key": key, "marked_by": marked_by})
+        payload = {"key": key, "marked_by": marked_by}
+        if reason:
+            payload["reason"] = reason
+        resp = _bc_api("POST", "/bc/custom/v2/so-buffer/inactive-skus", json=payload)
         body, status_code = _proxy_json(resp)
         return jsonify(body), status_code
     except requests.RequestException as exc:

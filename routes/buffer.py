@@ -322,6 +322,7 @@ def _group_buffer(orders: list, overrides: list, inactive_skus: list | None = No
             g["inactive_id"] = inactive_row.get("id")
             g["inactive_marked_by"] = inactive_row.get("marked_by")
             g["inactive_marked_at"] = inactive_row.get("marked_at")
+            g["inactive_reason"] = inactive_row.get("reason")
             sku_inactive.append(g)
         else:
             sku_active.append(g)
