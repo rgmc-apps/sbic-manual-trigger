@@ -197,7 +197,27 @@ import { activateActionTab } from "./tabs.js";
     } else {
       raw = data.fuzzyMatches || [];
     }
-    return normalizeCandidates(type, raw);
+    const candidates = normalizeCandidates(type, raw);
+    return type === "branch" ? narrowBranchCandidates(candidates, group) : candidates;
+  }
+
+  // Narrows a branch suggestion list down to candidates whose BC customer matches the
+  // PO's own linked customer name, or whose ship-to name relates to the branch text
+  // being resolved — cuts out cross-customer noise (e.g. unrelated branches surfacing
+  // because their name happens to fuzzy-match) so the list is short enough to scan at
+  // a glance. Falls back to the full unfiltered list when narrowing would leave
+  // nothing, so a genuinely new/unlinked customer still shows its matches.
+  function narrowBranchCandidates(candidates, group) {
+    const customerNorm = (group.customer_name || "").trim().toUpperCase();
+    const branchNorm = (group.key || "").trim().toUpperCase();
+    if (!customerNorm && !branchNorm) return candidates;
+    const narrowed = candidates.filter((c) => {
+      const candCustomer = (c.customerName || "").trim().toUpperCase();
+      const candName = (c.name || "").trim().toUpperCase();
+      return (customerNorm && candCustomer === customerNorm) ||
+        (branchNorm && candName && (branchNorm.includes(candName) || candName.includes(branchNorm)));
+    });
+    return narrowed.length ? narrowed : candidates;
   }
 
   // True when BC has more than one Customer record sharing this EXACT name — e.g. a
